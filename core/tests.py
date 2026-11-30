@@ -1397,3 +1397,67 @@ class SeniorFeeMatchingTests(APITestCase):
         )
         self._pay(self._student('SS3-S', 'male', 'science'))
         self.assertEqual(FeePayment.objects.get().total_amount, 160000)
+
+
+class ListQueryCountTests(APITestCase):
+    """Lists the Finance and Students pages load must not cost extra queries per row."""
+
+    def setUp(self):
+        self.year = AcademicYear.objects.create(
+            name='2026-2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31), is_active=True
+        )
+        self.klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        self.fee = FeeStructure.objects.create(
+            academic_year=self.year, grade=7, fee_type='tuition', student_type='new', amount=50000
+        )
+        self.manager = User.objects.create_user(username='perf-mgr', password='pw12345!', role='management')
+        self.client.force_authenticate(user=self.manager)
+        self.n = 0
+
+    def _add(self, count):
+        for _ in range(count):
+            self.n += 1
+            user = User.objects.create_user(username=f'perf{self.n}', password='pw12345!', role='student')
+            student = Student.objects.create(user=user, student_id=f'P{self.n}', current_class=self.klass)
+            FeePayment.objects.create(
+                student=student, fee_structure=self.fee, academic_year=self.year, term='first',
+                amount_paid=10000, total_amount=50000, status='partial', due_date=date(2026, 9, 30),
+                transaction_id=f'PT{self.n}',
+            )
+
+    def _queries(self, url):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        with CaptureQueriesContext(connection) as ctx:
+            response = self.client.get(url)
+        self.assertEqual(response.status_code, 200)
+        return len(ctx)
+
+    def test_fee_payments_list_does_not_grow_with_rows(self):
+        self._add(3)
+        small = self._queries('/api/fee-payments/')
+        self._add(20)
+        self.assertEqual(self._queries('/api/fee-payments/'), small)
+
+    def test_students_list_does_not_grow_with_rows(self):
+        self._add(3)
+        small = self._queries('/api/students/')
+        self._add(20)
+        self.assertEqual(self._queries('/api/students/'), small)
+
+    def test_staff_list_does_not_grow_with_rows(self):
+        def staff(n):
+            user = User.objects.create_user(username=f'st{n}', password='pw12345!', role='staff')
+            Staff.objects.create(user=user, staff_id=f'S{n}')
+        for n in range(3):
+            staff(n)
+        small = self._queries('/api/staff/')
+        for n in range(3, 15):
+            staff(n)
+        self.assertEqual(self._queries('/api/staff/'), small)
+
+    def test_pages_hold_up_to_200_rows(self):
+        self._add(25)
+        data = self.client.get('/api/fee-payments/').json()
+        self.assertEqual(len(data['results']), 25)
+        self.assertIsNone(data['next'])
