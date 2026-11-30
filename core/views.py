@@ -254,6 +254,9 @@ class StudentViewSet(viewsets.ModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
     def get_queryset(self):
+        return self._scoped_queryset().select_related('user', 'current_class').prefetch_related('parents').order_by('id')
+
+    def _scoped_queryset(self):
         user = self.request.user
         if user.role == 'admin' or user.role == 'management':
             queryset = Student.objects.all()
@@ -302,6 +305,9 @@ class StaffViewSet(viewsets.ModelViewSet):
         return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
 
     def get_queryset(self):
+        return self._scoped_queryset().select_related('user', 'class_teacher__academic_year').prefetch_related('subjects').order_by('id')
+
+    def _scoped_queryset(self):
         user = self.request.user
         if user.role in ['admin', 'management']:
             return Staff.objects.all()
@@ -634,6 +640,11 @@ class FeePaymentViewSet(viewsets.ModelViewSet):
         return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
 
     def get_queryset(self):
+        # The serializer reads the student's name, the fee type and the year for
+        # every row; without these joins each row cost three extra queries.
+        return self._scoped_queryset().select_related('student__user', 'fee_structure', 'academic_year')
+
+    def _scoped_queryset(self):
         user = self.request.user
         if user.role == 'admin' or user.role == 'management':
             queryset = FeePayment.objects.all()

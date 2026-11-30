@@ -153,7 +153,8 @@ class StudentSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
     def get_parents_count(self, obj):
-        return obj.parents.count()
+        # len() on .all() uses the prefetched parents; .count() would query per student.
+        return len(obj.parents.all())
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -173,7 +174,7 @@ class StaffSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
     def get_subjects_count(self, obj):
-        return obj.subjects.count()
+        return len(obj.subjects.all())  # prefetched in the list view
 
     def get_assigned_classes(self, obj):
         """

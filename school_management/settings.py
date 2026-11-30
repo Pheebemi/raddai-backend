@@ -184,7 +184,9 @@ REST_FRAMEWORK = {
         'rest_framework.permissions.IsAuthenticated',
     ),
     'DEFAULT_PAGINATION_CLASS': 'rest_framework.pagination.PageNumberPagination',
-    'PAGE_SIZE': 20,
+    # The frontend follows `next` links until it has everything, so a page of 20 meant
+    # hundreds of sequential requests for payments/students. 200 per page is 10x fewer.
+    'PAGE_SIZE': 200,
     'DEFAULT_RENDERER_CLASSES': (
         'rest_framework.renderers.JSONRenderer',
     ),
