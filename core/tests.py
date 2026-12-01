@@ -1655,3 +1655,41 @@ class SchoolDayBoundaryTests(APITestCase):
         start, end = _day_bounds(date(2026, 12, 2))
         self.assertEqual(start.astimezone(dt_tz.utc), datetime(2026, 12, 1, 23, 0, tzinfo=dt_tz.utc))
         self.assertEqual(end.astimezone(dt_tz.utc), datetime(2026, 12, 2, 23, 0, tzinfo=dt_tz.utc))
+
+
+class PaymentEntryWithoutDatabaseConstraintsTests(APITestCase):
+    """The ledger has no DB-level foreign keys (the school's MySQL refused them), so Django must still clean up."""
+
+    def setUp(self):
+        from .models import PaymentEntry
+        self.PaymentEntry = PaymentEntry
+        self.year = AcademicYear.objects.create(
+            name='2026-2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31), is_active=True
+        )
+        klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        fee = FeeStructure.objects.create(
+            academic_year=self.year, grade=7, fee_type='tuition', student_type='new', amount=50000
+        )
+        user = User.objects.create_user(username='kid', password='pw12345!', role='student')
+        self.student = Student.objects.create(user=user, student_id='K1', current_class=klass)
+        self.cashier = User.objects.create_user(username='cashx', password='pw12345!', role='staff')
+        self.payment = FeePayment(
+            student=self.student, fee_structure=fee, academic_year=self.year, term='first',
+            amount_paid=10000, total_amount=50000, status='partial', due_date=date(2026, 9, 30), transaction_id='X1',
+        )
+        self.payment._recorded_by = self.cashier
+        self.payment.save()
+
+    def test_deleting_a_payment_deletes_its_entries(self):
+        self.assertEqual(self.PaymentEntry.objects.count(), 1)
+        self.payment.delete()
+        self.assertEqual(self.PaymentEntry.objects.count(), 0)
+
+    def test_deleting_a_student_deletes_payment_entries(self):
+        self.student.delete()
+        self.assertEqual(self.PaymentEntry.objects.count(), 0)
+
+    def test_deleting_the_cashier_keeps_the_entry(self):
+        self.cashier.delete()
+        entry = self.PaymentEntry.objects.get()
+        self.assertIsNone(entry.recorded_by)

@@ -400,12 +400,15 @@ class PaymentEntry(models.Model):
     are built from these. Written automatically whenever a FeePayment's
     amount_paid goes up (see core/signals.py).
     """
-    payment = models.ForeignKey(FeePayment, on_delete=models.CASCADE, related_name='entries')
+    # db_constraint=False: no database-level foreign key. The school's MySQL
+    # refused to create one (errno 150, table/column types differ from older
+    # tables); Django still cascades and nulls these in code, and joins work.
+    payment = models.ForeignKey(FeePayment, on_delete=models.CASCADE, related_name='entries', db_constraint=False)
     amount = models.DecimalField(max_digits=10, decimal_places=2)
     method = models.CharField(max_length=50, blank=True)
     reference = models.CharField(max_length=100, blank=True)
     recorded_by = models.ForeignKey(
-        'User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+        'User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+', db_constraint=False
     )
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 
