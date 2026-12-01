@@ -510,7 +510,7 @@ class FeeStructureViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [permissions.IsAuthenticated()]
-        return [permissions.IsAuthenticated(), IsManagementOrAdmin()]
+        return [permissions.IsAuthenticated(), IsCashierOrManagement()]
 
     def _refresh_payments(self, fee_structure):
         # A changed fee must reach everyone who already paid under that grade.
@@ -659,7 +659,9 @@ class FeePaymentViewSet(viewsets.ModelViewSet):
         # management/admin so a student or parent can't POST/PATCH their own
         # "paid" status directly (has_object_permission only guards existing
         # objects, not create, so this needs its own check).
-        if self.action in ['create', 'update', 'partial_update', 'destroy', 'recalculate']:
+        if self.action == 'recalculate':
+            return [permissions.IsAuthenticated(), IsCashierOrManagement()]
+        if self.action in ['create', 'update', 'partial_update', 'destroy']:
             return [permissions.IsAuthenticated(), IsManagementOrAdmin()]
         return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
 
@@ -2010,7 +2012,7 @@ def dashboard_stats(request):
     user = request.user
     stats = {}
 
-    if user.role == 'management':
+    if user.role == 'management' or is_cashier(user):
         # Auto-mark payments from previous (inactive) years as overdue if still pending/partial
         active_year = AcademicYear.objects.filter(is_active=True).first()
         if active_year:
@@ -2159,6 +2161,11 @@ def dashboard_stats(request):
                 is_active=True, for_management=True
             ).order_by('-created_at')[:5].count()
         }
+
+        if user.role != 'management':
+            # The cashier gets the Finance page's numbers, not students' results.
+            stats['top_performers'] = []
+            stats['recent_results'] = []
 
     elif user.role == 'staff':
         try:

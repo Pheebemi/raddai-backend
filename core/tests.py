@@ -1547,8 +1547,27 @@ class CashierDeskTests(APITestCase):
         self.assertEqual(self.client.patch(f'/api/fee-payments/{payment.id}/', {'amount_paid': 1}, format='json').status_code, 403)
         self.assertEqual(self.client.delete(f'/api/students/{self.amina.id}/').status_code, 403)
         self.assertEqual(self.client.patch(f'/api/students/{self.amina.id}/', {'gender': 'male'}, format='json').status_code, 403)
+
+    def test_cashier_has_the_finance_page_features(self):
+        """Same as management on the Finance page: fee structures, stats, recalculate."""
+        created = self.client.post('/api/fee-structures/', {
+            'academic_year': self.year.id, 'grade': 8, 'fee_type': 'tuition', 'student_type': 'new', 'amount': 60000,
+        }, format='json')
+        self.assertEqual(created.status_code, 201, created.content)
+        self.assertEqual(
+            self.client.patch(f"/api/fee-structures/{created.json()['id']}/", {'amount': 65000}, format='json').status_code, 200
+        )
+        self.assertEqual(self.client.delete(f"/api/fee-structures/{created.json()['id']}/").status_code, 204)
+        self.assertEqual(self.client.post('/api/fee-payments/recalculate/', {}, format='json').status_code, 200)
+        stats = self.client.get('/api/dashboard/stats/').json()
+        self.assertIn('total_revenue', stats)
+        self.assertEqual((stats['top_performers'], stats['recent_results']), ([], []))
+
+    def test_teacher_cannot_use_finance_page_endpoints(self):
+        self.client.force_authenticate(user=self.teacher_user)
         self.assertEqual(self.client.post('/api/fee-structures/', {}, format='json').status_code, 403)
-        self.assertEqual(self.client.patch(f'/api/fee-structures/{self.fee.id}/', {'amount': 1}, format='json').status_code, 403)
+        self.assertEqual(self.client.post('/api/fee-payments/recalculate/', {}, format='json').status_code, 403)
+        self.assertNotIn('total_revenue', self.client.get('/api/dashboard/stats/').json())
 
     def test_a_plain_teacher_still_sees_only_their_own_class(self):
         self._pay(self.amina, 20000)
