@@ -536,20 +536,26 @@ class FeeStructureViewSet(viewsets.ModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
 
-def _resolve_tuition_fee(student, academic_year):
-    """Resolve the most specific tuition rate for a student's current class."""
-    if not student or not student.current_class or not academic_year:
+def _resolve_tuition_fee(student, academic_year, klass=None, student_type=None):
+    """
+    Resolve the most specific tuition rate for a student's current class.
+    `klass` and `student_type` let a caller ask "what would this student pay
+    in that class" (next session's fee on the report card).
+    """
+    klass = klass or (student.current_class if student else None)
+    if not student or not klass or not academic_year:
         return None
 
-    grade = student.current_class.grade
-    section = student.current_class.section
+    grade = klass.grade
+    section = klass.section
+    student_type = student_type or student.student_type
 
-    def find_fee(student_type):
+    def find_fee(fee_student_type):
         return FeeStructure.objects.filter(
             academic_year=academic_year,
             grade=grade,
             fee_type=FeeStructure.FeeType.TUITION,
-            student_type=student_type,
+            student_type=fee_student_type,
         ).filter(
             # A rate for "All" genders or departments (blank) fits everyone, so
             # e.g. SS 3 Science for all genders matches a male Science student.
@@ -560,8 +566,8 @@ def _resolve_tuition_fee(student, academic_year):
             Q(section=section) | Q(section='')
         ).order_by('-section', '-gender', '-department').first()
 
-    fee_structure = find_fee(student.student_type)
-    if not fee_structure and student.student_type == StudentType.RETURNING:
+    fee_structure = find_fee(student_type)
+    if not fee_structure and student_type == StudentType.RETURNING:
         fee_structure = find_fee(StudentType.NEW)
     return fee_structure
 
@@ -902,6 +908,48 @@ class AttendanceViewSet(viewsets.ModelViewSet):
         if self.action in ['create', 'update', 'partial_update', 'destroy', 'delete_day']:
             return [permissions.IsAuthenticated(), IsStaffManagementOrAdmin()]
         return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
+
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary(self, request):
+        """
+        Days present/absent per student for one academic year, counted by the
+        database so a report card never needs the whole attendance table.
+        Present includes late; absent includes excused, so present + absent = days
+        recorded. Scoped like the list: management sees everyone, a teacher their
+        class, a student themselves, a parent their children.
+        """
+        year_id = request.query_params.get('academic_year')
+        year = (
+            AcademicYear.objects.filter(pk=year_id).first() if year_id
+            else AcademicYear.objects.filter(is_active=True).first()
+        )
+        if not year:
+            return Response({'error': 'No academic year found'}, status=status.HTTP_400_BAD_REQUEST)
+
+        qs = self.get_queryset().filter(date__gte=year.start_date, date__lte=year.end_date)
+        student_id = request.query_params.get('student')
+        class_id = request.query_params.get('class_id')
+        if student_id:
+            qs = qs.filter(student_id=student_id)
+        if class_id:
+            qs = qs.filter(student__current_class_id=class_id)
+
+        present_statuses = [Attendance.AttendanceStatus.PRESENT, Attendance.AttendanceStatus.LATE]
+        rows = qs.order_by().values('student_id').annotate(
+            present=Count('id', filter=Q(status__in=present_statuses)),
+            absent=Count('id', filter=~Q(status__in=present_statuses)),
+        )
+        students = []
+        for row in rows:
+            total = row['present'] + row['absent']
+            students.append({
+                'student': row['student_id'],
+                'total_days': total,
+                'present': row['present'],
+                'absent': row['absent'],
+                'percentage': round(row['present'] * 100 / total) if total else 0,
+            })
+        return Response({'academic_year': year.id, 'start_date': year.start_date, 'end_date': year.end_date, 'students': students})
 
     @action(detail=False, methods=['post'], url_path='delete-day')
     def delete_day(self, request):
@@ -1495,6 +1543,96 @@ def payment_receipt(request, entry_id):
         pk=entry_id,
     )
     return Response(PaymentEntrySerializer(entry).data)
+
+
+TERM_LABELS = {'first': 'First Term', 'second': 'Second Term', 'third': 'Third Term'}
+HIGHEST_GRADE = 12  # SS 3: the last class, so its students graduate after the third term
+
+
+def _can_see_student_fees(user, student):
+    if user.role in ('admin', 'management') or is_cashier(user):
+        return True
+    if user.role == 'student':
+        return student.user_id == user.id
+    if user.role == 'parent':
+        return user.parent_profile.children.filter(pk=student.pk).exists() if hasattr(user, 'parent_profile') else False
+    if user.role == 'staff':
+        cls = student.current_class
+        return bool(cls and cls.class_teacher_id and cls.class_teacher.user_id == user.id)
+    return False
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def next_term_info(request):
+    """
+    The "Next term" box on a report card: the fee the student will pay next
+    term (same rules as every other fee lookup) and when the term begins.
+    After the third term it looks at the next session and the
+    next class up. Fee is null when it cannot be worked out yet (no fee set
+    up, no next session), and the card says "to be announced".
+
+    Params: term (first|second|third), academic_year (default active), and
+    either student (one student) or class_id (a whole class, for the export).
+    """
+    term = request.query_params.get('term')
+    if term not in TERM_LABELS:
+        return Response({'error': 'term must be first, second or third'}, status=status.HTTP_400_BAD_REQUEST)
+    year_id = request.query_params.get('academic_year')
+    year = AcademicYear.objects.filter(pk=year_id).first() if year_id else AcademicYear.objects.filter(is_active=True).first()
+    if not year:
+        return Response({'error': 'No academic year found'}, status=status.HTTP_400_BAD_REQUEST)
+
+    student_id = request.query_params.get('student')
+    class_id = request.query_params.get('class_id')
+    if student_id:
+        students = list(Student.objects.filter(pk=student_id).select_related('current_class__class_teacher__user'))
+        if not students:
+            return Response({'error': 'Student not found'}, status=status.HTTP_404_NOT_FOUND)
+    elif class_id:
+        students = list(Student.objects.filter(current_class_id=class_id).select_related('current_class'))
+    else:
+        return Response({'error': 'student or class_id is required'}, status=status.HTTP_400_BAD_REQUEST)
+    if any(not _can_see_student_fees(request.user, s) for s in students):
+        return Response({'error': 'Not allowed'}, status=status.HTTP_403_FORBIDDEN)
+
+    next_year = None
+    if term == 'third':
+        next_year = AcademicYear.objects.filter(start_date__gt=year.start_date).order_by('start_date').first()
+        next_term = 'first'
+        resumption = next_year.first_term_resumes if next_year else None
+    else:
+        next_term = 'second' if term == 'first' else 'third'
+        resumption = year.second_term_resumes if term == 'first' else year.third_term_resumes
+
+    results = {}
+    for student in students:
+        cls = student.current_class
+        info = {'fee': None, 'class_name': cls.name if cls else '', 'graduating': False}
+        if cls and term != 'third' and cls.academic_year_id == year.id:
+            fee = _resolve_tuition_fee(student, year)
+            info['fee'] = float(fee.amount) if fee else None
+        elif cls and term == 'third' and cls.academic_year_id == year.id:
+            if cls.grade >= HIGHEST_GRADE:
+                info['graduating'] = True
+            elif next_year:
+                grade = cls.grade + 1 if cls.grade + 1 != 0 else 1  # Nursery 2 (-1) goes to Primary 1 (1)
+                candidates = Class.objects.filter(academic_year=next_year, grade=grade)
+                next_class = candidates.filter(section=cls.section).first() or candidates.first()
+                if next_class:
+                    info['class_name'] = next_class.name
+                    fee = _resolve_tuition_fee(student, next_year, klass=next_class, student_type=StudentType.RETURNING)
+                    info['fee'] = float(fee.amount) if fee else None
+        results[str(student.pk)] = info
+
+    return Response({
+        'term': term,
+        'next_term': next_term,
+        'next_term_label': TERM_LABELS[next_term],
+        'next_session': next_year.name if next_year else None,
+        'resumption_date': resumption,
+        'students': results,
+    })
 
 
 def _check_exam_portal_key(request):

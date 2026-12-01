@@ -103,6 +103,11 @@ class AcademicYear(models.Model):
     first_term_visible = models.BooleanField(default=False)
     second_term_visible = models.BooleanField(default=False)
     third_term_visible = models.BooleanField(default=False)
+    # Printed on report cards ("Next term"). Each is the day that term begins;
+    # the third term's card reads the next session's first_term_resumes.
+    first_term_resumes = models.DateField(null=True, blank=True)
+    second_term_resumes = models.DateField(null=True, blank=True)
+    third_term_resumes = models.DateField(null=True, blank=True)
 
     class Meta:
         ordering = ['-start_date']

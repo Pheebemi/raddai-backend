@@ -1693,3 +1693,208 @@ class PaymentEntryWithoutDatabaseConstraintsTests(APITestCase):
         self.cashier.delete()
         entry = self.PaymentEntry.objects.get()
         self.assertIsNone(entry.recorded_by)
+
+
+class AttendanceSummaryTests(APITestCase):
+    """Report-card attendance: days present/absent per student for one session."""
+
+    def setUp(self):
+        from .models import Attendance
+        self.Attendance = Attendance
+        self.year = AcademicYear.objects.create(
+            name='2026-2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31), is_active=True
+        )
+        self.old_year = AcademicYear.objects.create(
+            name='2025-2026', start_date=date(2025, 9, 1), end_date=date(2026, 7, 31), is_active=False
+        )
+        self.klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        self.other = Class.objects.create(name='JSS 2 A', grade=8, section='A', academic_year=self.year)
+        tu = User.objects.create_user(username='teach', password='pw12345!', role='staff')
+        teacher = Staff.objects.create(user=tu, staff_id='T1')
+        self.klass.class_teacher = teacher
+        self.klass.save()
+        self.teacher_user = tu
+        self.manager = User.objects.create_user(username='mgr', password='pw12345!', role='management')
+        self.amina = self._student('S1', self.klass)
+        self.bello = self._student('S2', self.klass)
+        self.efe = self._student('S3', self.other)
+        # Amina: 3 present, 1 late, 1 absent, 1 excused in this session + 1 present last session
+        for day, status in [(14, 'present'), (15, 'present'), (16, 'present'), (17, 'late'), (18, 'absent'), (21, 'excused')]:
+            self.Attendance.objects.create(student=self.amina, date=date(2026, 9, day), status=status, class_period=self.klass)
+        self.Attendance.objects.create(student=self.amina, date=date(2026, 3, 2), status='present', class_period=self.klass)
+        self.Attendance.objects.create(student=self.bello, date=date(2026, 9, 14), status='absent', class_period=self.klass)
+        self.Attendance.objects.create(student=self.efe, date=date(2026, 9, 14), status='present', class_period=self.other)
+
+    def _student(self, sid, klass):
+        user = User.objects.create_user(username=sid.lower(), password='pw12345!', role='student')
+        return Student.objects.create(user=user, student_id=sid, current_class=klass)
+
+    def _summary(self, **params):
+        response = self.client.get('/api/attendance/summary/', params)
+        self.assertEqual(response.status_code, 200, response.content)
+        return {row['student']: row for row in response.json()['students']}
+
+    def test_counts_present_with_late_and_absent_with_excused(self):
+        self.client.force_authenticate(user=self.manager)
+        amina = self._summary()[self.amina.id]
+        self.assertEqual((amina['present'], amina['absent'], amina['total_days'], amina['percentage']), (4, 2, 6, 67))
+
+    def test_only_the_chosen_session_is_counted(self):
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(self._summary()[self.amina.id]['total_days'], 6)  # the March 2026 day belongs to the old session
+        old = self._summary(academic_year=self.old_year.id)
+        self.assertEqual(old[self.amina.id]['total_days'], 1)
+        self.assertNotIn(self.bello.id, old)
+
+    def test_filter_by_class_and_student(self):
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(set(self._summary(class_id=self.klass.id)), {self.amina.id, self.bello.id})
+        self.assertEqual(set(self._summary(student=self.efe.id)), {self.efe.id})
+
+    def test_scoping_by_role(self):
+        self.client.force_authenticate(user=self.teacher_user)
+        self.assertEqual(set(self._summary()), {self.amina.id, self.bello.id})  # own class only
+        self.client.force_authenticate(user=self.amina.user)
+        self.assertEqual(set(self._summary()), {self.amina.id})
+        from .models import Parent
+        parent_user = User.objects.create_user(username='par', password='pw12345!', role='parent')
+        parent = Parent.objects.create(user=parent_user, parent_id='P1')
+        parent.children.add(self.bello)
+        self.client.force_authenticate(user=parent_user)
+        self.assertEqual(set(self._summary()), {self.bello.id})
+
+    def test_no_session_is_a_clear_error(self):
+        AcademicYear.objects.update(is_active=False)
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(self.client.get('/api/attendance/summary/').status_code, 400)
+
+    def test_query_count_does_not_grow_with_students(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        self.client.force_authenticate(user=self.manager)
+        with CaptureQueriesContext(connection) as small:
+            self.client.get('/api/attendance/summary/')
+        for n in range(20):
+            kid = self._student(f'X{n}', self.klass)
+            self.Attendance.objects.create(student=kid, date=date(2026, 9, 14), status='present', class_period=self.klass)
+        with CaptureQueriesContext(connection) as big:
+            self.client.get('/api/attendance/summary/')
+        self.assertEqual(len(big), len(small))
+
+
+class NextTermFeeTests(APITestCase):
+    """The report card's 'Next term' box: fee, resumption date and where to pay."""
+
+    def setUp(self):
+        self.y1 = AcademicYear.objects.create(
+            name='2026-2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31), is_active=True,
+            second_term_resumes=date(2027, 1, 11), third_term_resumes=date(2027, 4, 19),
+        )
+        self.y2 = AcademicYear.objects.create(
+            name='2027-2028', start_date=date(2027, 9, 1), end_date=date(2028, 7, 31),
+            first_term_resumes=date(2027, 9, 13),
+        )
+        self.jss1 = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.y1)
+        self.jss2_next = Class.objects.create(name='JSS 2 A', grade=8, section='A', academic_year=self.y2)
+        self.ss3 = Class.objects.create(name='SS 3 A', grade=12, section='A', academic_year=self.y1)
+        self.nursery2 = Class.objects.create(name='Nursery 2', grade=-1, section='', academic_year=self.y1)
+        self.primary1_next = Class.objects.create(name='Primary 1', grade=1, section='', academic_year=self.y2)
+        FeeStructure.objects.create(academic_year=self.y1, grade=7, fee_type='tuition', student_type='new', amount=50000)
+        FeeStructure.objects.create(academic_year=self.y1, grade=12, fee_type='tuition', student_type='new', amount=90000)
+        FeeStructure.objects.create(academic_year=self.y1, grade=-1, fee_type='tuition', student_type='new', amount=20000)
+        FeeStructure.objects.create(academic_year=self.y2, grade=8, fee_type='tuition', student_type='returning', amount=70000)
+        FeeStructure.objects.create(academic_year=self.y2, grade=1, fee_type='tuition', student_type='returning', amount=40000)
+        teacher_user = User.objects.create_user(username='teach', password='pw12345!', role='staff')
+        teacher = Staff.objects.create(user=teacher_user, staff_id='T1')
+        self.jss1.class_teacher = teacher
+        self.jss1.save()
+        self.teacher_user = teacher_user
+        other_user = User.objects.create_user(username='teach2', password='pw12345!', role='staff')
+        Staff.objects.create(user=other_user, staff_id='T2')
+        self.other_teacher = other_user
+        self.manager = User.objects.create_user(username='mgr', password='pw12345!', role='management')
+        self.amina = self._student('S1', self.jss1)
+        self.bello = self._student('S2', self.jss1)
+        self.senior = self._student('S3', self.ss3)
+        self.tiny = self._student('S4', self.nursery2)
+        self.client.force_authenticate(user=self.manager)
+
+    def _student(self, sid, klass):
+        user = User.objects.create_user(username=sid.lower(), password='pw12345!', role='student')
+        return Student.objects.create(user=user, student_id=sid, current_class=klass, student_type='new')
+
+    def _info(self, **params):
+        response = self.client.get('/api/fees/next-term/', params)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()
+
+    def test_first_term_card_shows_second_term_fee_and_date(self):
+        data = self._info(term='first', student=self.amina.id)
+        self.assertEqual((data['next_term_label'], data['resumption_date']), ('Second Term', '2027-01-11'))
+        self.assertEqual(data['students'][str(self.amina.id)]['fee'], 50000.0)
+        self.assertIsNone(data['next_session'])
+
+    def test_second_term_card_shows_third_term_date(self):
+        data = self._info(term='second', student=self.amina.id)
+        self.assertEqual((data['next_term_label'], data['resumption_date']), ('Third Term', '2027-04-19'))
+
+    def test_third_term_card_uses_next_session_and_next_class(self):
+        data = self._info(term='third', student=self.amina.id)
+        self.assertEqual((data['next_term_label'], data['next_session'], data['resumption_date']),
+                         ('First Term', '2027-2028', '2027-09-13'))
+        info = data['students'][str(self.amina.id)]
+        self.assertEqual((info['fee'], info['class_name'], info['graduating']), (70000.0, 'JSS 2 A', False))
+
+    def test_nursery_two_moves_to_primary_one_not_grade_zero(self):
+        info = self._info(term='third', student=self.tiny.id)['students'][str(self.tiny.id)]
+        self.assertEqual((info['class_name'], info['fee']), ('Primary 1', 40000.0))
+
+    def test_final_class_is_graduating_with_no_fee(self):
+        info = self._info(term='third', student=self.senior.id)['students'][str(self.senior.id)]
+        self.assertEqual((info['graduating'], info['fee']), (True, None))
+
+    def test_no_next_session_or_no_fee_is_to_be_announced(self):
+        FeeStructure.objects.filter(academic_year=self.y2, grade=8).delete()
+        self.assertIsNone(self._info(term='third', student=self.amina.id)['students'][str(self.amina.id)]['fee'])
+        self.y2.delete()
+        data = self._info(term='third', student=self.amina.id)
+        self.assertEqual((data['next_session'], data['resumption_date']), (None, None))
+        self.assertIsNone(data['students'][str(self.amina.id)]['fee'])
+
+    def test_whole_class_in_one_call(self):
+        data = self._info(term='first', class_id=self.jss1.id)
+        self.assertEqual(set(data['students']), {str(self.amina.id), str(self.bello.id)})
+
+    def test_who_may_ask(self):
+        self.client.force_authenticate(user=self.amina.user)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first', 'student': self.amina.id}).status_code, 200)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first', 'student': self.bello.id}).status_code, 403)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first', 'class_id': self.jss1.id}).status_code, 403)
+        self.client.force_authenticate(user=self.teacher_user)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first', 'class_id': self.jss1.id}).status_code, 200)
+        self.client.force_authenticate(user=self.other_teacher)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first', 'class_id': self.jss1.id}).status_code, 403)
+        from .models import Parent
+        parent_user = User.objects.create_user(username='par', password='pw12345!', role='parent')
+        parent = Parent.objects.create(user=parent_user, parent_id='P1')
+        parent.children.add(self.bello)
+        self.client.force_authenticate(user=parent_user)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first', 'student': self.bello.id}).status_code, 200)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first', 'student': self.amina.id}).status_code, 403)
+
+    def test_bad_requests(self):
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'fourth', 'student': 1}).status_code, 400)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first'}).status_code, 400)
+        self.assertEqual(self.client.get('/api/fees/next-term/', {'term': 'first', 'student': 99999}).status_code, 404)
+
+    def test_resumption_dates_can_be_saved_and_cleared(self):
+        response = self.client.patch(f'/api/academic-years/{self.y1.id}/', {
+            'second_term_resumes': '2027-01-18',
+        }, format='json')
+        self.assertEqual(response.status_code, 200, response.content)
+        self.y1.refresh_from_db()
+        self.assertEqual(str(self.y1.second_term_resumes), '2027-01-18')
+        cleared = self.client.patch(f'/api/academic-years/{self.y1.id}/', {'second_term_resumes': None}, format='json')
+        self.assertEqual(cleared.status_code, 200)
+        self.y1.refresh_from_db()
+        self.assertIsNone(self.y1.second_term_resumes)
