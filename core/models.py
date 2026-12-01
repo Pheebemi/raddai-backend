@@ -392,6 +392,34 @@ class FeePayment(models.Model):
         return f"{self.student} - {self.fee_structure.fee_type} ({self.status})"
 
 
+class PaymentEntry(models.Model):
+    """
+    One money-in event for a fee payment: a payment record is a running total
+    per student/term, so without this a part-payment added later left no trace
+    of when it came in or who took it. The cashier's daily totals and receipts
+    are built from these. Written automatically whenever a FeePayment's
+    amount_paid goes up (see core/signals.py).
+    """
+    payment = models.ForeignKey(FeePayment, on_delete=models.CASCADE, related_name='entries')
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    method = models.CharField(max_length=50, blank=True)
+    reference = models.CharField(max_length=100, blank=True)
+    recorded_by = models.ForeignKey(
+        'User', on_delete=models.SET_NULL, null=True, blank=True, related_name='+'
+    )
+    created_at = models.DateTimeField(default=timezone.now, db_index=True)
+
+    class Meta:
+        ordering = ['-created_at', '-id']
+
+    @property
+    def receipt_number(self):
+        return f"RCP-{self.pk:06d}"
+
+    def __str__(self):
+        return f"{self.receipt_number}: {self.amount} ({self.method})"
+
+
 class StaffSalary(models.Model):
     """Salary record for staff per academic year and month"""
 

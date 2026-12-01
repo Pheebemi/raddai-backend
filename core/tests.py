@@ -3,6 +3,7 @@ from io import StringIO
 
 from rest_framework.test import APITestCase
 from django.test import override_settings
+from django.utils import timezone
 from django.core.management import call_command
 
 from .models import (
@@ -1461,3 +1462,173 @@ class ListQueryCountTests(APITestCase):
         data = self.client.get('/api/fee-payments/').json()
         self.assertEqual(len(data['results']), 25)
         self.assertIsNone(data['next'])
+
+
+class CashierDeskTests(APITestCase):
+    """The cashier (a staff member with the Cashier designation) runs the fee desk, and nothing else."""
+
+    def setUp(self):
+        from .models import PaymentEntry
+        self.PaymentEntry = PaymentEntry
+        self.year = AcademicYear.objects.create(
+            name='2026-2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31), is_active=True
+        )
+        self.klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        self.fee = FeeStructure.objects.create(
+            academic_year=self.year, grade=7, fee_type='tuition', student_type='new', amount=50000
+        )
+        self.cashier_user = User.objects.create_user(
+            username='cash', password='pw12345!', first_name='Cathy', last_name='Cashier', role='staff'
+        )
+        Staff.objects.create(user=self.cashier_user, staff_id='C1', designation='cashier')
+        self.teacher_user = User.objects.create_user(username='tea', password='pw12345!', role='staff')
+        Staff.objects.create(user=self.teacher_user, staff_id='T1', designation='teacher')
+        self.manager = User.objects.create_user(username='mgr', password='pw12345!', role='management')
+        self.amina = self._student('S1', 'Amina')
+        self.bello = self._student('S2', 'Bello')
+        self.client.force_authenticate(user=self.cashier_user)
+
+    def _student(self, sid, name):
+        user = User.objects.create_user(username=sid.lower(), password='pw12345!', first_name=name, role='student')
+        return Student.objects.create(user=user, student_id=sid, current_class=self.klass, student_type='new')
+
+    def _pay(self, student, amount, method='Cash', term='first'):
+        return self.client.post('/api/payments/record-manual/', {
+            'student_id': student.id, 'amount': amount, 'term': term, 'payment_method': method,
+        }, format='json')
+
+    def test_cashier_records_a_payment_and_it_is_logged_with_their_name(self):
+        response = self._pay(self.amina, 20000)
+        self.assertEqual(response.status_code, 201, response.content)
+        entry = self.PaymentEntry.objects.get()
+        self.assertEqual((entry.amount, entry.method, entry.recorded_by), (20000, 'Cash', self.cashier_user))
+        self.assertTrue(entry.receipt_number.startswith('RCP-'))
+
+    def test_a_second_part_payment_is_a_second_entry_and_the_total_still_adds_up(self):
+        self._pay(self.amina, 20000)
+        self._pay(self.amina, 30000, method='Transfer')
+        payment = FeePayment.objects.get()
+        self.assertEqual((payment.amount_paid, payment.status), (50000, 'paid'))
+        self.assertEqual(self.PaymentEntry.objects.count(), 2)
+        self.assertEqual(sorted(e.amount for e in self.PaymentEntry.objects.all()), [20000, 30000])
+
+    def test_paying_more_than_the_balance_is_refused(self):
+        response = self._pay(self.amina, 60000)  # fee is 50,000
+        self.assertEqual(response.status_code, 400)
+        self.assertIn('balance is ₦50,000.00', response.json()['error'])
+        self.assertFalse(self.PaymentEntry.objects.exists())
+        self._pay(self.amina, 30000)
+        self.assertEqual(self._pay(self.amina, 30000).status_code, 400)  # only 20,000 left
+        self.assertEqual(self._pay(self.amina, 20000).status_code, 200)
+
+    def test_teacher_parent_and_student_cannot_record_payments(self):
+        for user in (self.teacher_user, self.amina.user):
+            self.client.force_authenticate(user=user)
+            self.assertEqual(self._pay(self.amina, 1000).status_code, 403, user.username)
+        self.assertFalse(FeePayment.objects.exists())
+
+    def test_management_still_records_payments(self):
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(self._pay(self.amina, 5000).status_code, 201)
+        self.assertEqual(self.PaymentEntry.objects.get().recorded_by, self.manager)
+
+    def test_cashier_can_read_all_payments_and_search_students_but_not_change_them(self):
+        self._pay(self.amina, 20000)
+        self._pay(self.bello, 10000)
+        payments = self.client.get('/api/fee-payments/').json()['results']
+        self.assertEqual(len(payments), 2)
+        found = self.client.get('/api/students/', {'search': 'Bello'}).json()['results']
+        self.assertEqual([s['student_id'] for s in found], ['S2'])
+        by_class = self.client.get('/api/students/', {'class_id': self.klass.id}).json()['results']
+        self.assertEqual(len(by_class), 2)
+        payment = FeePayment.objects.first()
+        self.assertEqual(self.client.get(f'/api/fee-payments/{payment.id}/').status_code, 200)
+        self.assertEqual(self.client.delete(f'/api/fee-payments/{payment.id}/').status_code, 403)
+        self.assertEqual(self.client.patch(f'/api/fee-payments/{payment.id}/', {'amount_paid': 1}, format='json').status_code, 403)
+        self.assertEqual(self.client.delete(f'/api/students/{self.amina.id}/').status_code, 403)
+        self.assertEqual(self.client.patch(f'/api/students/{self.amina.id}/', {'gender': 'male'}, format='json').status_code, 403)
+        self.assertEqual(self.client.post('/api/fee-structures/', {}, format='json').status_code, 403)
+        self.assertEqual(self.client.patch(f'/api/fee-structures/{self.fee.id}/', {'amount': 1}, format='json').status_code, 403)
+
+    def test_a_plain_teacher_still_sees_only_their_own_class(self):
+        self._pay(self.amina, 20000)
+        self.client.force_authenticate(user=self.teacher_user)
+        self.assertEqual(self.client.get('/api/students/').json()['results'], [])
+        self.assertEqual(self.client.get('/api/fee-payments/').json()['results'], [])
+
+    def test_cashier_cannot_see_salaries_or_other_classes_results(self):
+        self.assertEqual(self.client.get('/api/staff-salaries/').status_code, 403)
+        self.assertEqual(self.client.get('/api/results/').json()['results'], [])
+
+    def test_summary_totals_by_day_method_week_month_and_session(self):
+        from datetime import datetime, timedelta
+        self._pay(self.amina, 20000, method='Cash')
+        self._pay(self.bello, 10000, method='Transfer')
+        self._pay(self.bello, 5000, method='cash')
+        yesterday = timezone.now() - timedelta(days=1)
+        first = self.PaymentEntry.objects.order_by('id').first()
+        self.PaymentEntry.objects.filter(pk=first.pk).update(created_at=yesterday)
+        from .views import school_today, SCHOOL_TZ
+        today = school_today()
+        data = self.client.get('/api/fees/cashier-summary/').json()
+        self.assertEqual(data['date'], today.isoformat())
+        self.assertEqual(data['day']['total'], 15000.0)
+        self.assertEqual(data['day']['count'], 2)
+        methods = {m['method']: m['total'] for m in data['day']['by_method']}
+        self.assertEqual(methods, {'Transfer': 10000.0, 'cash': 5000.0})
+        self.assertEqual(data['session']['total'], 35000.0)
+        self.assertEqual(data['session']['by_term']['first'], 35000.0)
+        self.assertEqual(len(data['entries']), 2)
+        self.assertGreaterEqual(data['month_total'], 15000.0)
+        past = self.client.get('/api/fees/cashier-summary/', {'date': yesterday.astimezone(SCHOOL_TZ).date().isoformat()}).json()
+        self.assertEqual(past['day']['total'], 20000.0)
+
+    def test_summary_rejects_a_bad_date_and_outsiders(self):
+        self.assertEqual(self.client.get('/api/fees/cashier-summary/', {'date': 'yesterday'}).status_code, 400)
+        for user in (self.teacher_user, self.amina.user):
+            self.client.force_authenticate(user=user)
+            self.assertEqual(self.client.get('/api/fees/cashier-summary/').status_code, 403)
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(self.client.get('/api/fees/cashier-summary/').status_code, 200)
+
+    def test_receipt_shows_the_balance_after_that_payment(self):
+        self._pay(self.amina, 20000)
+        self._pay(self.amina, 10000)
+        first, second = self.PaymentEntry.objects.order_by('id')
+        one = self.client.get(f'/api/fees/receipts/{first.id}/').json()
+        two = self.client.get(f'/api/fees/receipts/{second.id}/').json()
+        self.assertEqual((one['amount'], one['paid_to_date'], one['balance']), ('20000.00', 20000, 30000))
+        self.assertEqual((two['amount'], two['paid_to_date'], two['balance']), ('10000.00', 30000, 20000))
+        self.assertEqual(two['student_name'], 'Amina')
+        self.assertEqual(two['recorded_by_name'], 'Cathy Cashier')
+        self.assertEqual(self.client.get('/api/fees/receipts/999999/').status_code, 404)
+        self.client.force_authenticate(user=self.teacher_user)
+        self.assertEqual(self.client.get(f'/api/fees/receipts/{first.id}/').status_code, 403)
+
+    def test_recalculating_fees_does_not_log_money(self):
+        from .views import refresh_payment_totals
+        self._pay(self.amina, 20000)
+        FeeStructure.objects.filter(pk=self.fee.pk).update(amount=40000)
+        refresh_payment_totals(FeePayment.objects.all())
+        self.assertEqual(self.PaymentEntry.objects.count(), 1)
+
+    def test_backfill_creates_one_entry_per_existing_payment(self):
+        import importlib
+        from django.apps import apps
+        self._pay(self.amina, 20000)
+        self._pay(self.bello, 10000)
+        self.PaymentEntry.objects.all().delete()
+        migration = importlib.import_module('core.migrations.0023_payment_entry_ledger')
+        migration.backfill_entries(apps, None)
+        self.assertEqual(sorted(e.amount for e in self.PaymentEntry.objects.all()), [10000, 20000])
+
+
+class SchoolDayBoundaryTests(APITestCase):
+    """A payment at 00:30 in Nigeria (23:30 UTC the day before) belongs to the Nigerian day."""
+
+    def test_midnight_boundary_uses_nigerian_time(self):
+        from datetime import datetime, timezone as dt_tz
+        from .views import _day_bounds
+        start, end = _day_bounds(date(2026, 12, 2))
+        self.assertEqual(start.astimezone(dt_tz.utc), datetime(2026, 12, 1, 23, 0, tzinfo=dt_tz.utc))
+        self.assertEqual(end.astimezone(dt_tz.utc), datetime(2026, 12, 2, 23, 0, tzinfo=dt_tz.utc))
