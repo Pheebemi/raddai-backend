@@ -510,7 +510,7 @@ class FeeStructureViewSet(viewsets.ModelViewSet):
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [permissions.IsAuthenticated()]
-        return [permissions.IsAuthenticated(), IsCashierOrManagement()]
+        return [permissions.IsAuthenticated(), IsManagementOrAdmin()]
 
     def _refresh_payments(self, fee_structure):
         # A changed fee must reach everyone who already paid under that grade.

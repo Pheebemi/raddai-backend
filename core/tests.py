@@ -1548,16 +1548,20 @@ class CashierDeskTests(APITestCase):
         self.assertEqual(self.client.delete(f'/api/students/{self.amina.id}/').status_code, 403)
         self.assertEqual(self.client.patch(f'/api/students/{self.amina.id}/', {'gender': 'male'}, format='json').status_code, 403)
 
-    def test_cashier_has_the_finance_page_features(self):
-        """Same as management on the Finance page: fee structures, stats, recalculate."""
-        created = self.client.post('/api/fee-structures/', {
+    def test_cashier_can_view_but_not_change_fee_structures(self):
+        listed = self.client.get('/api/fee-structures/')
+        self.assertEqual(listed.status_code, 200)
+        self.assertEqual(len(listed.json()), 1)
+        self.assertEqual(self.client.post('/api/fee-structures/', {
             'academic_year': self.year.id, 'grade': 8, 'fee_type': 'tuition', 'student_type': 'new', 'amount': 60000,
-        }, format='json')
-        self.assertEqual(created.status_code, 201, created.content)
-        self.assertEqual(
-            self.client.patch(f"/api/fee-structures/{created.json()['id']}/", {'amount': 65000}, format='json').status_code, 200
-        )
-        self.assertEqual(self.client.delete(f"/api/fee-structures/{created.json()['id']}/").status_code, 204)
+        }, format='json').status_code, 403)
+        self.assertEqual(self.client.patch(f'/api/fee-structures/{self.fee.id}/', {'amount': 1}, format='json').status_code, 403)
+        self.assertEqual(self.client.delete(f'/api/fee-structures/{self.fee.id}/').status_code, 403)
+        self.fee.refresh_from_db()
+        self.assertEqual(self.fee.amount, 50000)
+
+    def test_cashier_has_the_rest_of_the_finance_page(self):
+        """Stats, recalculate and recording payments work like management's; results stay out of the stats."""
         self.assertEqual(self.client.post('/api/fee-payments/recalculate/', {}, format='json').status_code, 200)
         stats = self.client.get('/api/dashboard/stats/').json()
         self.assertIn('total_revenue', stats)
