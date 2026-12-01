@@ -53,6 +53,7 @@ urlpatterns = [
 
     # Cashier desk: today's takings and a single receipt
     path('fees/cashier-summary/', views.cashier_summary, name='cashier_summary'),
+    path('fees/next-term/', views.next_term_info, name='next_term_info'),
     path('fees/receipts/<int:entry_id>/', views.payment_receipt, name='payment_receipt'),
 
     # Get per-term fee for current student
