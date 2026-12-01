@@ -1,9 +1,10 @@
 from rest_framework import serializers
 from django.contrib.auth import authenticate
+from django.db import models
 from .models import (
     User, AcademicYear, Class, Subject, Student, Staff, Parent,
     Result, FeeStructure, FeePayment, StaffSalary, Announcement, Attendance,
-    AdmissionSetting, AdmissionFee, Application, ClassLevel, get_today, score_limits_for_grade
+    AdmissionSetting, AdmissionFee, Application, ClassLevel, PaymentEntry, get_today, score_limits_for_grade
 )
 
 
@@ -531,3 +532,53 @@ class ApplicationListSerializer(serializers.ModelSerializer):
             'status', 'status_display', 'contact_phone', 'contact_email',
             'amount_paid', 'paid_at', 'submitted_at', 'created_at',
         ]
+
+class PaymentEntrySerializer(serializers.ModelSerializer):
+    """One receipt line: who paid how much, when, and what is still owed on that term."""
+    receipt_number = serializers.ReadOnlyField()
+    student_pk = serializers.IntegerField(source='payment.student_id', read_only=True)
+    student_id = serializers.CharField(source='payment.student.student_id', read_only=True)
+    student_name = serializers.SerializerMethodField()
+    class_name = serializers.SerializerMethodField()
+    term = serializers.CharField(source='payment.term', read_only=True)
+    academic_year_name = serializers.CharField(source='payment.academic_year.name', read_only=True, default='')
+    total_fee = serializers.DecimalField(source='payment.total_amount', max_digits=10, decimal_places=2, read_only=True)
+    status = serializers.CharField(source='payment.status', read_only=True)
+    recorded_by_name = serializers.SerializerMethodField()
+    paid_to_date = serializers.SerializerMethodField()
+    balance = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PaymentEntry
+        fields = [
+            'id', 'receipt_number', 'amount', 'method', 'reference', 'created_at',
+            'student_pk', 'student_id', 'student_name', 'class_name', 'term', 'academic_year_name',
+            'total_fee', 'status', 'recorded_by_name', 'paid_to_date', 'balance',
+        ]
+
+    def get_student_name(self, obj):
+        user = obj.payment.student.user
+        return user.get_full_name() or user.username
+
+    def get_class_name(self, obj):
+        cls = obj.payment.student.current_class
+        return cls.name if cls else ''
+
+    def get_recorded_by_name(self, obj):
+        user = obj.recorded_by
+        if not user:
+            return 'Online / system'
+        return user.get_full_name() or user.username
+
+    def get_paid_to_date(self, obj):
+        # Supplied by the view in bulk (context) to avoid a query per row.
+        lookup = self.context.get('paid_to_date')
+        if lookup is not None and obj.pk in lookup:
+            return lookup[obj.pk]
+        earlier = PaymentEntry.objects.filter(payment=obj.payment).filter(
+            models.Q(created_at__lt=obj.created_at) | models.Q(created_at=obj.created_at, id__lte=obj.id)
+        )
+        return sum((e.amount for e in earlier), 0)
+
+    def get_balance(self, obj):
+        return max(obj.payment.total_amount - self.get_paid_to_date(obj), 0)

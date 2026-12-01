@@ -51,6 +51,10 @@ urlpatterns = [
     # Management/admin recording an offline (cash, bank transfer, etc.) payment
     path('payments/record-manual/', views.record_manual_payment, name='record_manual_payment'),
 
+    # Cashier desk: today's takings and a single receipt
+    path('fees/cashier-summary/', views.cashier_summary, name='cashier_summary'),
+    path('fees/receipts/<int:entry_id>/', views.payment_receipt, name='payment_receipt'),
+
     # Get per-term fee for current student
     path('fees/student-term-fee/', views.get_student_term_fee, name='student_term_fee'),
 

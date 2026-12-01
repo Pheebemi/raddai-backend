@@ -6,9 +6,11 @@ from django.contrib.auth import authenticate
 from django.db import transaction
 from django.db.models import Q, Sum, Count
 from django.utils import timezone
+from django.shortcuts import get_object_or_404
+import datetime as _datetime
 from .models import (
     User, AcademicYear, Class, Subject, Student, Staff, Parent,
-    Result, FeeStructure, FeePayment, StaffSalary, Announcement, Attendance,
+    Result, FeeStructure, FeePayment, PaymentEntry, StaffSalary, Announcement, Attendance,
     AdmissionSetting, AdmissionFee, Application, ClassLevel, StudentType
 )
 from .serializers import (
@@ -29,6 +31,10 @@ class IsOwnerOrAdmin(permissions.BasePermission):
 
     def has_object_permission(self, request, view, obj):
         if request.user.role == 'admin' or request.user.role == 'management':
+            return True
+
+        # The cashier can look up a student's fee records, never change anything.
+        if request.method in permissions.SAFE_METHODS and isinstance(obj, (FeePayment, Student)) and is_cashier(request.user):
             return True
 
         if request.user.role == 'student' and hasattr(obj, 'user'):
@@ -70,6 +76,24 @@ class IsManagementOrAdmin(permissions.BasePermission):
         if not request.user or not request.user.is_authenticated:
             return False
         return request.user.role in ['management', 'admin']
+
+
+def is_cashier(user):
+    """A staff member whose designation is Cashier. No separate login role: management just sets the designation."""
+    return bool(
+        user and user.is_authenticated and user.role == 'staff'
+        and Staff.objects.filter(user=user, designation=Staff.Designation.CASHIER).exists()
+    )
+
+
+class IsCashierOrManagement(permissions.BasePermission):
+    """Fee desk access: the cashier, management and admin."""
+
+    def has_permission(self, request, view):
+        user = request.user
+        if not user or not user.is_authenticated:
+            return False
+        return user.role in ('management', 'admin') or is_cashier(user)
 
 
 class IsStaffManagementOrAdmin(permissions.BasePermission):
@@ -258,7 +282,7 @@ class StudentViewSet(viewsets.ModelViewSet):
 
     def _scoped_queryset(self):
         user = self.request.user
-        if user.role == 'admin' or user.role == 'management':
+        if user.role == 'admin' or user.role == 'management' or is_cashier(user):
             queryset = Student.objects.all()
             class_id = self.request.query_params.get('class_id')
             if class_id:
@@ -635,7 +659,9 @@ class FeePaymentViewSet(viewsets.ModelViewSet):
         # management/admin so a student or parent can't POST/PATCH their own
         # "paid" status directly (has_object_permission only guards existing
         # objects, not create, so this needs its own check).
-        if self.action in ['create', 'update', 'partial_update', 'destroy', 'recalculate']:
+        if self.action == 'recalculate':
+            return [permissions.IsAuthenticated(), IsCashierOrManagement()]
+        if self.action in ['create', 'update', 'partial_update', 'destroy']:
             return [permissions.IsAuthenticated(), IsManagementOrAdmin()]
         return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
 
@@ -646,7 +672,7 @@ class FeePaymentViewSet(viewsets.ModelViewSet):
 
     def _scoped_queryset(self):
         user = self.request.user
-        if user.role == 'admin' or user.role == 'management':
+        if user.role == 'admin' or user.role == 'management' or is_cashier(user):
             queryset = FeePayment.objects.all()
             student_id = self.request.query_params.get('student')
             if student_id:
@@ -1249,10 +1275,10 @@ def verify_flutterwave_payment(request):
 
 
 @api_view(['POST'])
-@permission_classes([IsManagementOrAdmin])
+@permission_classes([IsCashierOrManagement])
 def record_manual_payment(request):
     """
-    Management/admin recording an offline payment (cash, bank transfer, POS, etc.).
+    Cashier, management or admin recording an offline payment (cash, bank transfer, POS, etc.).
     Reuses the same resolve/accumulate/status logic as the Flutterwave path so the
     resulting FeePayment is indistinguishable to the student/parent portals — only
     payment_method differs from 'flutterwave'.
@@ -1325,6 +1351,15 @@ def record_manual_payment(request):
                      f"Choose a different term."
         }, status=status.HTTP_400_BAD_REQUEST)
 
+    # Money taken must match what is owed: refuse (rather than silently trim) an
+    # amount above the balance, so the cashier's till and the records agree.
+    balance = total_amount - float(existing.amount_paid or 0 if existing else 0)
+    if amount > balance + 0.005:
+        return Response({
+            'error': f"{term.capitalize()} Term's balance is ₦{max(balance, 0):,.2f} but ₦{amount:,.2f} was entered. "
+                     "Enter the balance or less."
+        }, status=status.HTTP_400_BAD_REQUEST)
+
     if existing:
         new_amount_paid = min(float(existing.amount_paid or 0) + amount, total_amount)
         existing.amount_paid = new_amount_paid
@@ -1333,11 +1368,12 @@ def record_manual_payment(request):
         existing.transaction_id = transaction_id
         existing.payment_method = payment_method
         existing.remarks = remarks or existing.remarks
+        existing._recorded_by = request.user
         existing.save()
         return Response(FeePaymentSerializer(existing).data, status=status.HTTP_200_OK)
 
     payment_status = FeePayment.PaymentStatus.PAID if amount >= total_amount else FeePayment.PaymentStatus.PARTIAL
-    payment = FeePayment.objects.create(
+    payment = FeePayment(
         student=student,
         fee_structure=fee_structure,
         academic_year=academic_year,
@@ -1350,7 +1386,115 @@ def record_manual_payment(request):
         remarks=remarks,
         due_date=due_date,
     )
+    payment._recorded_by = request.user
+    payment.save()
     return Response(FeePaymentSerializer(payment).data, status=status.HTTP_201_CREATED)
+
+
+# Nigeria is UTC+1 all year (no daylight saving), and the server runs on UTC,
+# so "today" for the cashier is worked out here rather than from server time.
+SCHOOL_TZ = _datetime.timezone(_datetime.timedelta(hours=1))
+
+
+def school_today():
+    return timezone.now().astimezone(SCHOOL_TZ).date()
+
+
+def _day_bounds(day):
+    """[start, end) of a calendar day in school time, as aware datetimes (no DB timezone tables needed)."""
+    from datetime import datetime, time, timedelta
+    start = datetime.combine(day, time.min, tzinfo=SCHOOL_TZ)
+    return start, start + timedelta(days=1)
+
+
+def _entry_serializer_context(entries):
+    """paid_to_date for each entry in one pass, so a day's list costs two queries, not one per row."""
+    payment_ids = {e.payment_id for e in entries}
+    running = {}
+    lookup = {}
+    for entry in PaymentEntry.objects.filter(payment_id__in=payment_ids).order_by('created_at', 'id'):
+        running[entry.payment_id] = running.get(entry.payment_id, 0) + entry.amount
+        lookup[entry.pk] = running[entry.payment_id]
+    return {'paid_to_date': lookup}
+
+
+@api_view(['GET'])
+@permission_classes([IsCashierOrManagement])
+def cashier_summary(request):
+    """
+    The cashier's home screen: money taken on one day (default today), this
+    week, this month and this session, plus that day's payments for the till
+    count. Built from PaymentEntry so a part-payment counts on the day it came
+    in, not the day the term's record was first created.
+    """
+    from datetime import date, timedelta
+    from django.db.models import Count
+    from .serializers import PaymentEntrySerializer
+
+    raw_date = request.query_params.get('date')
+    try:
+        day = date.fromisoformat(raw_date) if raw_date else school_today()
+    except ValueError:
+        return Response({'error': 'date must look like 2026-12-01'}, status=status.HTTP_400_BAD_REQUEST)
+
+    def total(qs):
+        return float(qs.aggregate(t=Sum('amount'))['t'] or 0)
+
+    day_start, day_end = _day_bounds(day)
+    day_qs = PaymentEntry.objects.filter(created_at__gte=day_start, created_at__lt=day_end)
+    week_start = _day_bounds(day - timedelta(days=day.weekday()))[0]
+    month_start = _day_bounds(day.replace(day=1))[0]
+
+    by_method = {}
+    for row in day_qs.values('method').annotate(total=Sum('amount'), count=Count('id')):
+        label = (row['method'] or '').strip() or 'Other'
+        # "cash" and "Cash" are the same till; keep the first spelling seen ("POS" stays "POS").
+        entry = by_method.setdefault(label.casefold(), {'method': label, 'total': 0.0, 'count': 0})
+        entry['total'] += float(row['total'] or 0)
+        entry['count'] += row['count']
+
+    active_year = AcademicYear.objects.filter(is_active=True).first()
+    session = None
+    if active_year:
+        year_qs = PaymentEntry.objects.filter(payment__academic_year=active_year)
+        session = {
+            'name': active_year.name,
+            'total': total(year_qs),
+            'by_term': {t: total(year_qs.filter(payment__term=t)) for t in ('first', 'second', 'third')},
+        }
+
+    entries = list(
+        day_qs.select_related(
+            'payment__student__user', 'payment__student__current_class', 'payment__academic_year', 'recorded_by'
+        )
+    )
+    context = _entry_serializer_context(entries)
+    return Response({
+        'date': day.isoformat(),
+        'day': {
+            'total': total(day_qs),
+            'count': len(entries),
+            'by_method': sorted(by_method.values(), key=lambda m: -m['total']),
+        },
+        'week_total': total(PaymentEntry.objects.filter(created_at__gte=week_start, created_at__lt=day_end)),
+        'month_total': total(PaymentEntry.objects.filter(created_at__gte=month_start, created_at__lt=day_end)),
+        'session': session,
+        'entries': PaymentEntrySerializer(entries, many=True, context=context).data,
+    })
+
+
+@api_view(['GET'])
+@permission_classes([IsCashierOrManagement])
+def payment_receipt(request, entry_id):
+    """One receipt: the single payment event, with the balance left on that term afterwards."""
+    from .serializers import PaymentEntrySerializer
+    entry = get_object_or_404(
+        PaymentEntry.objects.select_related(
+            'payment__student__user', 'payment__student__current_class', 'payment__academic_year', 'recorded_by'
+        ),
+        pk=entry_id,
+    )
+    return Response(PaymentEntrySerializer(entry).data)
 
 
 def _check_exam_portal_key(request):
@@ -1868,7 +2012,7 @@ def dashboard_stats(request):
     user = request.user
     stats = {}
 
-    if user.role == 'management':
+    if user.role == 'management' or is_cashier(user):
         # Auto-mark payments from previous (inactive) years as overdue if still pending/partial
         active_year = AcademicYear.objects.filter(is_active=True).first()
         if active_year:
@@ -2017,6 +2161,11 @@ def dashboard_stats(request):
                 is_active=True, for_management=True
             ).order_by('-created_at')[:5].count()
         }
+
+        if user.role != 'management':
+            # The cashier gets the Finance page's numbers, not students' results.
+            stats['top_performers'] = []
+            stats['recent_results'] = []
 
     elif user.role == 'staff':
         try:
