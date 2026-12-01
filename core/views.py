@@ -903,6 +903,48 @@ class AttendanceViewSet(viewsets.ModelViewSet):
             return [permissions.IsAuthenticated(), IsStaffManagementOrAdmin()]
         return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
 
+    @action(detail=False, methods=['get'], url_path='summary')
+    def summary(self, request):
+        """
+        Days present/absent per student for one academic year, counted by the
+        database so a report card never needs the whole attendance table.
+        Present includes late; absent includes excused, so present + absent = days
+        recorded. Scoped like the list: management sees everyone, a teacher their
+        class, a student themselves, a parent their children.
+        """
+        year_id = request.query_params.get('academic_year')
+        year = (
+            AcademicYear.objects.filter(pk=year_id).first() if year_id
+            else AcademicYear.objects.filter(is_active=True).first()
+        )
+        if not year:
+            return Response({'error': 'No academic year found'}, status=status.HTTP_400_BAD_REQUEST)
+
+        qs = self.get_queryset().filter(date__gte=year.start_date, date__lte=year.end_date)
+        student_id = request.query_params.get('student')
+        class_id = request.query_params.get('class_id')
+        if student_id:
+            qs = qs.filter(student_id=student_id)
+        if class_id:
+            qs = qs.filter(student__current_class_id=class_id)
+
+        present_statuses = [Attendance.AttendanceStatus.PRESENT, Attendance.AttendanceStatus.LATE]
+        rows = qs.order_by().values('student_id').annotate(
+            present=Count('id', filter=Q(status__in=present_statuses)),
+            absent=Count('id', filter=~Q(status__in=present_statuses)),
+        )
+        students = []
+        for row in rows:
+            total = row['present'] + row['absent']
+            students.append({
+                'student': row['student_id'],
+                'total_days': total,
+                'present': row['present'],
+                'absent': row['absent'],
+                'percentage': round(row['present'] * 100 / total) if total else 0,
+            })
+        return Response({'academic_year': year.id, 'start_date': year.start_date, 'end_date': year.end_date, 'students': students})
+
     @action(detail=False, methods=['post'], url_path='delete-day')
     def delete_day(self, request):
         """

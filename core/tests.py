@@ -1693,3 +1693,90 @@ class PaymentEntryWithoutDatabaseConstraintsTests(APITestCase):
         self.cashier.delete()
         entry = self.PaymentEntry.objects.get()
         self.assertIsNone(entry.recorded_by)
+
+
+class AttendanceSummaryTests(APITestCase):
+    """Report-card attendance: days present/absent per student for one session."""
+
+    def setUp(self):
+        from .models import Attendance
+        self.Attendance = Attendance
+        self.year = AcademicYear.objects.create(
+            name='2026-2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31), is_active=True
+        )
+        self.old_year = AcademicYear.objects.create(
+            name='2025-2026', start_date=date(2025, 9, 1), end_date=date(2026, 7, 31), is_active=False
+        )
+        self.klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        self.other = Class.objects.create(name='JSS 2 A', grade=8, section='A', academic_year=self.year)
+        tu = User.objects.create_user(username='teach', password='pw12345!', role='staff')
+        teacher = Staff.objects.create(user=tu, staff_id='T1')
+        self.klass.class_teacher = teacher
+        self.klass.save()
+        self.teacher_user = tu
+        self.manager = User.objects.create_user(username='mgr', password='pw12345!', role='management')
+        self.amina = self._student('S1', self.klass)
+        self.bello = self._student('S2', self.klass)
+        self.efe = self._student('S3', self.other)
+        # Amina: 3 present, 1 late, 1 absent, 1 excused in this session + 1 present last session
+        for day, status in [(14, 'present'), (15, 'present'), (16, 'present'), (17, 'late'), (18, 'absent'), (21, 'excused')]:
+            self.Attendance.objects.create(student=self.amina, date=date(2026, 9, day), status=status, class_period=self.klass)
+        self.Attendance.objects.create(student=self.amina, date=date(2026, 3, 2), status='present', class_period=self.klass)
+        self.Attendance.objects.create(student=self.bello, date=date(2026, 9, 14), status='absent', class_period=self.klass)
+        self.Attendance.objects.create(student=self.efe, date=date(2026, 9, 14), status='present', class_period=self.other)
+
+    def _student(self, sid, klass):
+        user = User.objects.create_user(username=sid.lower(), password='pw12345!', role='student')
+        return Student.objects.create(user=user, student_id=sid, current_class=klass)
+
+    def _summary(self, **params):
+        response = self.client.get('/api/attendance/summary/', params)
+        self.assertEqual(response.status_code, 200, response.content)
+        return {row['student']: row for row in response.json()['students']}
+
+    def test_counts_present_with_late_and_absent_with_excused(self):
+        self.client.force_authenticate(user=self.manager)
+        amina = self._summary()[self.amina.id]
+        self.assertEqual((amina['present'], amina['absent'], amina['total_days'], amina['percentage']), (4, 2, 6, 67))
+
+    def test_only_the_chosen_session_is_counted(self):
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(self._summary()[self.amina.id]['total_days'], 6)  # the March 2026 day belongs to the old session
+        old = self._summary(academic_year=self.old_year.id)
+        self.assertEqual(old[self.amina.id]['total_days'], 1)
+        self.assertNotIn(self.bello.id, old)
+
+    def test_filter_by_class_and_student(self):
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(set(self._summary(class_id=self.klass.id)), {self.amina.id, self.bello.id})
+        self.assertEqual(set(self._summary(student=self.efe.id)), {self.efe.id})
+
+    def test_scoping_by_role(self):
+        self.client.force_authenticate(user=self.teacher_user)
+        self.assertEqual(set(self._summary()), {self.amina.id, self.bello.id})  # own class only
+        self.client.force_authenticate(user=self.amina.user)
+        self.assertEqual(set(self._summary()), {self.amina.id})
+        from .models import Parent
+        parent_user = User.objects.create_user(username='par', password='pw12345!', role='parent')
+        parent = Parent.objects.create(user=parent_user, parent_id='P1')
+        parent.children.add(self.bello)
+        self.client.force_authenticate(user=parent_user)
+        self.assertEqual(set(self._summary()), {self.bello.id})
+
+    def test_no_session_is_a_clear_error(self):
+        AcademicYear.objects.update(is_active=False)
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(self.client.get('/api/attendance/summary/').status_code, 400)
+
+    def test_query_count_does_not_grow_with_students(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        self.client.force_authenticate(user=self.manager)
+        with CaptureQueriesContext(connection) as small:
+            self.client.get('/api/attendance/summary/')
+        for n in range(20):
+            kid = self._student(f'X{n}', self.klass)
+            self.Attendance.objects.create(student=kid, date=date(2026, 9, 14), status='present', class_period=self.klass)
+        with CaptureQueriesContext(connection) as big:
+            self.client.get('/api/attendance/summary/')
+        self.assertEqual(len(big), len(small))
