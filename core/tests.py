@@ -1898,3 +1898,105 @@ class NextTermFeeTests(APITestCase):
         self.assertEqual(cleared.status_code, 200)
         self.y1.refresh_from_db()
         self.assertIsNone(self.y1.second_term_resumes)
+
+
+class ResultsListFilterTests(APITestCase):
+    """The results list can be narrowed on the server, and costs the same however many results come back."""
+
+    def setUp(self):
+        self.year = AcademicYear.objects.create(
+            name='2026-2027', start_date=date(2026, 9, 1), end_date=date(2027, 7, 31), is_active=True
+        )
+        self.other_year = AcademicYear.objects.create(
+            name='2025-2026', start_date=date(2025, 9, 1), end_date=date(2026, 7, 31)
+        )
+        self.klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        self.other = Class.objects.create(name='JSS 2 A', grade=8, section='A', academic_year=self.year)
+        from .models import Subject
+        self.maths = Subject.objects.create(name='Mathematics')
+        self.english = Subject.objects.create(name='English')
+        self.fee = FeeStructure.objects.create(
+            academic_year=self.year, grade=7, fee_type='tuition', student_type='new', amount=50000
+        )
+        self.manager = User.objects.create_user(username='mgr', password='pw12345!', role='management')
+        self.client.force_authenticate(user=self.manager)
+        self.n = 0
+
+    def _student(self, klass):
+        self.n += 1
+        user = User.objects.create_user(username=f'rs{self.n}', password='pw12345!', first_name=f'Kid{self.n}', role='student')
+        return Student.objects.create(user=user, student_id=f'R{self.n}', current_class=klass)
+
+    def _result(self, student, subject, term='first', year=None, recorded=None):
+        return Result.objects.create(
+            student=student, subject=subject, academic_year=year or self.year, term=term,
+            recorded_class=recorded, ca1_score=5, ca2_score=5, ca3_score=5, exam_score=40,
+        )
+
+    def _pay(self, student, term='first'):
+        FeePayment.objects.create(
+            student=student, fee_structure=self.fee, academic_year=self.year, term=term,
+            amount_paid=50000, total_amount=50000, status='paid', due_date=date(2026, 9, 30),
+            transaction_id=f'RT{student.id}{term}',
+        )
+
+    def _list(self, **params):
+        response = self.client.get('/api/results/', params)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.json()['results']
+
+    def test_filters_by_class_term_year_and_subject(self):
+        a, b = self._student(self.klass), self._student(self.other)
+        self._result(a, self.maths, 'first', recorded=self.klass)
+        self._result(a, self.maths, 'second', recorded=self.klass)
+        self._result(a, self.english, 'first', recorded=self.klass)
+        self._result(a, self.maths, 'first', year=self.other_year, recorded=self.klass)
+        self._result(b, self.maths, 'first', recorded=self.other)
+        self.assertEqual(len(self._list()), 5)
+        self.assertEqual(len(self._list(class_id=self.klass.id)), 4)
+        self.assertEqual(len(self._list(class_id=self.klass.id, term='first', academic_year=self.year.id)), 2)
+        self.assertEqual(len(self._list(class_id=self.klass.id, term='first', academic_year=self.year.id, subject=self.english.id)), 1)
+        self.assertEqual(len(self._list(class_id=self.other.id)), 1)
+
+    def test_class_filter_falls_back_to_the_students_current_class(self):
+        a = self._student(self.klass)
+        self._result(a, self.maths, 'first', recorded=None)  # no class recorded
+        self.assertEqual(len(self._list(class_id=self.klass.id)), 1)
+        self.assertEqual(self._list(class_id=self.klass.id)[0]['class_id'], str(self.klass.id))
+        self.assertEqual(len(self._list(class_id=self.other.id)), 0)
+
+    def test_payment_status_is_right_per_student_and_term(self):
+        a, b = self._student(self.klass), self._student(self.klass)
+        self._pay(a, 'first')
+        for student in (a, b):
+            self._result(student, self.maths, 'first', recorded=self.klass)
+            self._result(student, self.maths, 'second', recorded=self.klass)
+        rows = {(r['student'], r['term']): r['payment_status'] for r in self._list()}
+        self.assertEqual(rows, {
+            (a.id, 'first'): True, (a.id, 'second'): False, (b.id, 'first'): False, (b.id, 'second'): False,
+        })
+
+    def test_query_count_does_not_grow_with_results(self):
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        for _ in range(3):
+            student = self._student(self.klass)
+            self._result(student, self.maths, recorded=self.klass)
+        with CaptureQueriesContext(connection) as small:
+            self._list(class_id=self.klass.id)
+        for _ in range(25):
+            student = self._student(self.klass)
+            self._pay(student)
+            self._result(student, self.maths, recorded=self.klass)
+            self._result(student, self.english, recorded=self.klass)
+        with CaptureQueriesContext(connection) as big:
+            rows = self._list(class_id=self.klass.id)
+        self.assertEqual(len(rows), 53)
+        self.assertEqual(len(big), len(small))
+
+    def test_other_roles_still_see_only_their_own_results(self):
+        a, b = self._student(self.klass), self._student(self.klass)
+        self._result(a, self.maths, recorded=self.klass)
+        self._result(b, self.maths, recorded=self.klass)
+        self.client.force_authenticate(user=a.user)
+        self.assertEqual([r['student'] for r in self._list(class_id=self.klass.id)], [a.id])
