@@ -294,6 +294,9 @@ class ResultSerializer(serializers.ModelSerializer):
 
     def get_payment_status(self, obj):
         """Check if fees are paid for this result's term and academic year"""
+        paid_keys = self.context.get('paid_keys')
+        if paid_keys is not None:  # the list view looked them all up in one query
+            return (obj.student_id, obj.academic_year_id, obj.term) in paid_keys
         from .models import FeePayment
         return FeePayment.objects.filter(
             student=obj.student,

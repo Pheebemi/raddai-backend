@@ -429,6 +429,49 @@ class ResultViewSet(viewsets.ModelViewSet):
                 return Result.objects.none()
         return Result.objects.none()
 
+    def list(self, request, *args, **kwargs):
+        """
+        The results list, narrowed on the server when asked (?class_id=&subject=&
+        academic_year=&term=) so a screen that needs one class and term no longer
+        downloads every result in the school. class_id means the class the result
+        was recorded in, or the student's current class when none was recorded,
+        the same as the class_id each result reports.
+        """
+        qs = self.filter_queryset(self.get_queryset()).select_related(
+            'student__user', 'student__current_class', 'subject', 'academic_year',
+            'recorded_class', 'uploaded_by__user',
+        )
+        params = request.query_params
+        if params.get('class_id'):
+            qs = qs.filter(
+                Q(recorded_class_id=params['class_id'])
+                | Q(recorded_class__isnull=True, student__current_class_id=params['class_id'])
+            )
+        if params.get('subject'):
+            qs = qs.filter(subject_id=params['subject'])
+        if params.get('academic_year'):
+            qs = qs.filter(academic_year_id=params['academic_year'])
+        if params.get('term'):
+            qs = qs.filter(term=params['term'])
+        qs = qs.order_by('id')
+
+        page = self.paginate_queryset(qs)
+        rows = page if page is not None else list(qs)
+
+        # Fee status for the whole batch in one query, not one per result.
+        context = self.get_serializer_context()
+        context['paid_keys'] = set(
+            FeePayment.objects.filter(
+                status=FeePayment.PaymentStatus.PAID,
+                student_id__in={r.student_id for r in rows},
+                academic_year_id__in={r.academic_year_id for r in rows},
+            ).values_list('student_id', 'academic_year_id', 'term')
+        )
+        serializer = self.get_serializer(rows, many=True, context=context)
+        if page is not None:
+            return self.get_paginated_response(serializer.data)
+        return Response(serializer.data)
+
     def get_permissions(self):
         if self.action in ['list', 'retrieve']:
             return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
