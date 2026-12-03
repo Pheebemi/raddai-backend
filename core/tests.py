@@ -2048,27 +2048,10 @@ class ReportSignatoryTests(APITestCase):
     def assign(self, key, klass):
         return self.client.post(f'/api/staff/{self.staff[key].id}/assign-class/', {'class_id': klass.id}, format='json')
 
-    def test_a_class_takes_two_class_teachers_and_refuses_a_third(self):
+    def test_assigning_a_class_teacher_sets_the_class(self):
         self.assertEqual(self.assign('t1', self.senior).status_code, 200)
-        self.assertEqual(self.assign('t2', self.senior).status_code, 200)
-        self.assertEqual(self.assign('t3', self.senior).status_code, 400)
         self.senior.refresh_from_db()
         self.assertEqual(self.senior.class_teacher_id, self.staff['t1'].id)
-        self.assertEqual(self.senior.co_class_teacher_id, self.staff['t2'].id)
-        # Saving the same class again keeps the second teacher in place.
-        self.assertEqual(self.assign('t2', self.senior).status_code, 200)
-        self.senior.refresh_from_db()
-        self.assertEqual(self.senior.co_class_teacher_id, self.staff['t2'].id)
-
-    def test_moving_a_teacher_frees_the_old_class(self):
-        self.assign('t1', self.senior)
-        self.assign('t2', self.senior)
-        self.assign('t2', self.primary)
-        self.senior.refresh_from_db()
-        self.assertIsNone(self.senior.co_class_teacher_id)
-        self.assertEqual(self.client.post(f"/api/staff/{self.staff['t2'].id}/assign-class/", {}, format='json').status_code, 200)
-        self.primary.refresh_from_db()
-        self.assertIsNone(self.primary.class_teacher_id)
 
     def png(self):
         import io
@@ -2089,9 +2072,8 @@ class ReportSignatoryTests(APITestCase):
                 self.assertEqual(r.status_code, 200, r.data)
                 self.assertTrue(r.data['has_signature'])
             self.assign('t1', self.primary)
-            self.assign('t2', self.primary)
             low = self.client.get('/api/report-signatories/', {'class_id': self.primary.id}).data
-            self.assertEqual([t['name'] for t in low['class_teachers']], ['T1 Staff', 'T2 Staff'])
+            self.assertEqual([t['name'] for t in low['class_teachers']], ['T1 Staff'])
             self.assertTrue(all(t['signature'].startswith('data:image/png;base64,') for t in low['class_teachers']))
             self.assertEqual((low['head']['title'], low['head']['name']), ('Headmaster', 'HEAD Staff'))
             high = self.client.get('/api/report-signatories/', {'class_id': self.senior.id}).data

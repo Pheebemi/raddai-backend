@@ -333,11 +333,7 @@ class StaffViewSet(viewsets.ModelViewSet):
         return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
 
     def get_queryset(self):
-        return self._scoped_queryset().select_related('user', 'class_teacher__academic_year').prefetch_related(
-            'subjects',
-            Prefetch('co_classes', queryset=Class.objects.select_related(
-                'academic_year', 'class_teacher__user', 'co_class_teacher__user')),
-        ).order_by('id')
+        return self._scoped_queryset().select_related('user', 'class_teacher__academic_year').prefetch_related('subjects').order_by('id')
 
     def _scoped_queryset(self):
         user = self.request.user
@@ -356,7 +352,6 @@ class StaffViewSet(viewsets.ModelViewSet):
 
         if not class_id:
             Class.objects.filter(class_teacher=staff).update(class_teacher=None)
-            Class.objects.filter(co_class_teacher=staff).update(co_class_teacher=None)
             serializer = self.get_serializer(staff)
             return Response(serializer.data)
 
@@ -365,21 +360,9 @@ class StaffViewSet(viewsets.ModelViewSet):
         except Class.DoesNotExist:
             return Response({'detail': 'Class not found.'}, status=status.HTTP_404_NOT_FOUND)
 
-        # A class has up to two class teachers: the first assigned and a second one.
-        if target_class.class_teacher_id not in (None, staff.id) and target_class.co_class_teacher_id not in (None, staff.id):
-            return Response(
-                {'detail': f'{target_class.name} already has two class teachers.'},
-                status=status.HTTP_400_BAD_REQUEST,
-            )
-
         Class.objects.filter(class_teacher=staff).exclude(pk=target_class.pk).update(class_teacher=None)
-        Class.objects.filter(co_class_teacher=staff).exclude(pk=target_class.pk).update(co_class_teacher=None)
-        if staff.id not in (target_class.class_teacher_id, target_class.co_class_teacher_id):
-            if target_class.class_teacher_id is None:
-                target_class.class_teacher = staff
-            else:
-                target_class.co_class_teacher = staff
-            target_class.save()
+        target_class.class_teacher = staff
+        target_class.save()
 
         serializer = self.get_serializer(staff)
         return Response(serializer.data)
@@ -438,8 +421,8 @@ def _signature_data_url(staff):
 @api_view(['GET'])
 @permission_classes([permissions.IsAuthenticated])
 def report_signatories(request):
-    """Who signs a class's report card: its class teacher(s) and the head (Headmaster below JSS 1, Principal from JSS 1)."""
-    klass = get_object_or_404(Class.objects.select_related('class_teacher__user', 'co_class_teacher__user'), pk=request.query_params.get('class_id'))
+    """Who signs a class's report card: its class teacher and the head (Headmaster below JSS 1, Principal from JSS 1)."""
+    klass = get_object_or_404(Class.objects.select_related('class_teacher__user'), pk=request.query_params.get('class_id'))
     is_primary = klass.grade < 7
     designation = Staff.Designation.HEAD_TEACHER if is_primary else Staff.Designation.PRINCIPAL
     heads = list(Staff.objects.filter(designation=designation).select_related('user').order_by('id'))
@@ -451,7 +434,7 @@ def report_signatories(request):
         'report_date': report_date.isoformat() if report_date else None,
         'class_teachers': [
             {'name': t.user.get_full_name(), 'signature': _signature_data_url(t)}
-            for t in (klass.class_teacher, klass.co_class_teacher) if t
+            for t in (klass.class_teacher,) if t
         ],
         'head': {
             'title': 'Headmaster' if is_primary else 'Principal',

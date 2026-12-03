@@ -129,11 +129,6 @@ class Class(models.Model):
     class_teacher = models.OneToOneField(
         'Staff', on_delete=models.SET_NULL, null=True, blank=True, related_name='class_teacher'
     )
-    # A class can have a second class teacher; both sign its report cards.
-    co_class_teacher = models.ForeignKey(
-        'Staff', on_delete=models.SET_NULL, null=True, blank=True, related_name='co_classes',
-        db_constraint=False,
-    )
 
     class Meta:
         unique_together = ['grade', 'section', 'academic_year']

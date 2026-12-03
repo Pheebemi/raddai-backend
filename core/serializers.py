@@ -132,7 +132,6 @@ class ClassSerializer(serializers.ModelSerializer):
     """Serializer for Class model"""
     academic_year_name = serializers.CharField(source='academic_year.name', read_only=True)
     class_teacher_name = serializers.SerializerMethodField()
-    co_class_teacher_name = serializers.SerializerMethodField()
 
     class Meta:
         model = Class
@@ -141,11 +140,6 @@ class ClassSerializer(serializers.ModelSerializer):
     def get_class_teacher_name(self, obj):
         if obj.class_teacher:
             return obj.class_teacher.user.get_full_name()
-        return None
-
-    def get_co_class_teacher_name(self, obj):
-        if obj.co_class_teacher:
-            return obj.co_class_teacher.user.get_full_name()
         return None
 
 
@@ -196,14 +190,17 @@ class StaffSerializer(serializers.ModelSerializer):
         - If `class_teacher` OneToOne exists, wrap it in a list.
         - If there is no related class, return an empty list instead of raising.
         """
-        classes = []
+        # Safely handle when class_teacher relation does not exist
+        if not hasattr(obj, "class_teacher"):
+            return []
+
         try:
             if obj.class_teacher:
-                classes.append(obj.class_teacher)
+                return [ClassSerializer(obj.class_teacher).data]
         except Staff.class_teacher.RelatedObjectDoesNotExist:  # type: ignore[attr-defined]
-            pass
-        classes.extend(obj.co_classes.all())
-        return [ClassSerializer(c).data for c in classes]
+            return []
+
+        return []
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
