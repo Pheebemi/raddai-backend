@@ -215,11 +215,11 @@ class ParentSerializer(serializers.ModelSerializer):
         fields = '__all__'
 
     def get_children_count(self, obj):
-        return obj.children.count()
+        return len(obj.children.all())
 
     def get_children_details(self, obj):
         children = []
-        for student in obj.children.select_related('user', 'current_class').all():
+        for student in obj.children.all():
             children.append({
                 'id': student.id,
                 'student_id': student.student_id,
