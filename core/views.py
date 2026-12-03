@@ -4,7 +4,7 @@ from rest_framework.response import Response
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
 from django.db import transaction
-from django.db.models import Q, Sum, Count
+from django.db.models import Q, Sum, Count, Prefetch
 from django.utils import timezone
 from django.shortcuts import get_object_or_404
 import datetime as _datetime
@@ -371,13 +371,12 @@ class ParentViewSet(viewsets.ModelViewSet):
 
     def get_queryset(self):
         user = self.request.user
+        qs = Parent.objects.select_related('user').order_by('id').prefetch_related(
+            Prefetch('children', queryset=Student.objects.select_related('user', 'current_class'))
+        )
         if user.role in ['admin', 'management']:
-            return Parent.objects.all()
-        else:
-            try:
-                return Parent.objects.filter(user=user)
-            except Exception:
-                return Parent.objects.none()
+            return qs
+        return qs.filter(user=user)
 
     def perform_create(self, serializer):
         # Auto-generate parent_id if not provided

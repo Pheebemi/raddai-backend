@@ -1427,6 +1427,7 @@ class ListQueryCountTests(APITestCase):
             )
 
     def _queries(self, url):
+        from core.models import Parent
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
         with CaptureQueriesContext(connection) as ctx:
@@ -1769,6 +1770,7 @@ class AttendanceSummaryTests(APITestCase):
         self.assertEqual(self.client.get('/api/attendance/summary/').status_code, 400)
 
     def test_query_count_does_not_grow_with_students(self):
+        from core.models import Parent
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
         self.client.force_authenticate(user=self.manager)
@@ -1977,6 +1979,7 @@ class ResultsListFilterTests(APITestCase):
         })
 
     def test_query_count_does_not_grow_with_results(self):
+        from core.models import Parent
         from django.db import connection
         from django.test.utils import CaptureQueriesContext
         for _ in range(3):
@@ -2000,3 +2003,30 @@ class ResultsListFilterTests(APITestCase):
         self._result(b, self.maths, recorded=self.klass)
         self.client.force_authenticate(user=a.user)
         self.assertEqual([r['student'] for r in self._list(class_id=self.klass.id)], [a.id])
+
+
+class ParentListQueryCountTests(APITestCase):
+    def test_parent_list_query_count_is_constant(self):
+        from core.models import Parent
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+        from rest_framework.test import APIClient
+        admin = User.objects.create_user(username='pladmin', password='x', role='admin')
+        year = AcademicYear.objects.create(name='2031-2032', start_date=date(2031, 9, 1), end_date=date(2032, 7, 31), is_active=True)
+        klass = Class.objects.create(name='JSS 1', grade=7, section='A', academic_year=year)
+        for i in range(6):
+            pu = User.objects.create_user(username=f'plp{i}', password='x', role='parent')
+            parent = Parent.objects.create(user=pu, parent_id=f'PLP{i}')
+            for j in range(2):
+                su = User.objects.create_user(username=f'pls{i}{j}', password='x', role='student')
+                st = Student.objects.create(user=su, student_id=f'PLS{i}{j}', current_class=klass)
+                parent.children.add(st)
+        c = APIClient(HTTP_HOST='localhost')
+        c.force_authenticate(admin)
+        with CaptureQueriesContext(connection) as ctx:
+            r = c.get('/api/parents/')
+        self.assertEqual(r.status_code, 200)
+        rows = r.data['results'] if isinstance(r.data, dict) else r.data
+        self.assertEqual(len(rows), 6)
+        self.assertEqual(rows[0]['children_count'], 2)
+        self.assertLessEqual(len(ctx), 6)
