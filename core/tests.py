@@ -2030,3 +2030,101 @@ class ParentListQueryCountTests(APITestCase):
         self.assertEqual(len(rows), 6)
         self.assertEqual(rows[0]['children_count'], 2)
         self.assertLessEqual(len(ctx), 6)
+
+
+class ReportSignatoryTests(APITestCase):
+    def setUp(self):
+        from datetime import date
+        self.year = AcademicYear.objects.create(name='2033-2034', start_date=date(2033, 9, 1), end_date=date(2034, 7, 31), is_active=True)
+        self.primary = Class.objects.create(name='Primary 3', grade=3, section='A', academic_year=self.year)
+        self.senior = Class.objects.create(name='SS 1', grade=10, section='A', academic_year=self.year)
+        self.admin = User.objects.create_user(username='sg_admin', password='x', role='admin')
+        self.staff = {}
+        for key, designation in [('t1', 'teacher'), ('t2', 'teacher'), ('t3', 'teacher'), ('head', 'head_teacher'), ('principal', 'principal')]:
+            u = User.objects.create_user(username=f'sg_{key}', password='x', role='staff', first_name=key.upper(), last_name='Staff')
+            self.staff[key] = Staff.objects.create(user=u, staff_id=f'SG-{key}', designation=designation)
+        self.client.force_authenticate(self.admin)
+
+    def assign(self, key, klass):
+        return self.client.post(f'/api/staff/{self.staff[key].id}/assign-class/', {'class_id': klass.id}, format='json')
+
+    def test_a_class_takes_two_class_teachers_and_refuses_a_third(self):
+        self.assertEqual(self.assign('t1', self.senior).status_code, 200)
+        self.assertEqual(self.assign('t2', self.senior).status_code, 200)
+        self.assertEqual(self.assign('t3', self.senior).status_code, 400)
+        self.senior.refresh_from_db()
+        self.assertEqual(self.senior.class_teacher_id, self.staff['t1'].id)
+        self.assertEqual(self.senior.co_class_teacher_id, self.staff['t2'].id)
+        # Saving the same class again keeps the second teacher in place.
+        self.assertEqual(self.assign('t2', self.senior).status_code, 200)
+        self.senior.refresh_from_db()
+        self.assertEqual(self.senior.co_class_teacher_id, self.staff['t2'].id)
+
+    def test_moving_a_teacher_frees_the_old_class(self):
+        self.assign('t1', self.senior)
+        self.assign('t2', self.senior)
+        self.assign('t2', self.primary)
+        self.senior.refresh_from_db()
+        self.assertIsNone(self.senior.co_class_teacher_id)
+        self.assertEqual(self.client.post(f"/api/staff/{self.staff['t2'].id}/assign-class/", {}, format='json').status_code, 200)
+        self.primary.refresh_from_db()
+        self.assertIsNone(self.primary.class_teacher_id)
+
+    def png(self):
+        import io
+        from PIL import Image
+        buf = io.BytesIO()
+        Image.new('RGBA', (900, 400), (0, 0, 0, 0)).save(buf, format='PNG')
+        buf.seek(0)
+        buf.name = 'sig.png'
+        return buf
+
+    def test_signature_upload_and_signatories_by_section(self):
+        import tempfile
+        from datetime import date
+        from django.test import override_settings
+        with override_settings(MEDIA_ROOT=tempfile.mkdtemp()):
+            for key in ('t1', 't2', 'head', 'principal'):
+                r = self.client.post(f'/api/staff/{self.staff[key].id}/signature/', {'signature': self.png()}, format='multipart')
+                self.assertEqual(r.status_code, 200, r.data)
+                self.assertTrue(r.data['has_signature'])
+            self.assign('t1', self.primary)
+            self.assign('t2', self.primary)
+            low = self.client.get('/api/report-signatories/', {'class_id': self.primary.id}).data
+            self.assertEqual([t['name'] for t in low['class_teachers']], ['T1 Staff', 'T2 Staff'])
+            self.assertTrue(all(t['signature'].startswith('data:image/png;base64,') for t in low['class_teachers']))
+            self.assertEqual((low['head']['title'], low['head']['name']), ('Headmaster', 'HEAD Staff'))
+            high = self.client.get('/api/report-signatories/', {'class_id': self.senior.id}).data
+            self.assertEqual((high['head']['title'], high['head']['name']), ('Principal', 'PRINCIPAL Staff'))
+            self.assertEqual(high['class_teachers'], [])
+            self.assertIsNone(high['report_date'])
+            self.year.second_term_report_date = date(2034, 1, 5)
+            self.year.save()
+            dated = self.client.get('/api/report-signatories/', {'class_id': self.senior.id, 'term': 'second'}).data
+            self.assertEqual(dated['report_date'], '2034-01-05')
+            self.assertEqual(self.client.delete(f"/api/staff/{self.staff['t1'].id}/signature/").data['has_signature'], False)
+
+    def test_white_paper_background_becomes_transparent(self):
+        import io
+        import tempfile
+        from django.test import override_settings
+        from PIL import Image, ImageDraw
+        img = Image.new('RGB', (300, 120), 'white')
+        ImageDraw.Draw(img).line([(10, 100), (290, 20)], fill=(10, 10, 120), width=6)
+        buf = io.BytesIO()
+        img.save(buf, format='JPEG')
+        buf.seek(0)
+        buf.name = 'scan.jpg'
+        with override_settings(MEDIA_ROOT=tempfile.mkdtemp()):
+            self.assertEqual(self.client.post(f"/api/staff/{self.staff['t1'].id}/signature/", {'signature': buf}, format='multipart').status_code, 200)
+            self.staff['t1'].refresh_from_db()
+            out = Image.open(self.staff['t1'].signature.path).convert('RGBA')
+            self.assertEqual(out.getpixel((2, 2))[3], 0)          # paper: transparent
+            self.assertGreater(out.getpixel((150, 60))[3], 150)   # ink: kept
+
+    def test_bad_upload_is_refused_and_other_staff_cannot_upload(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        bad = SimpleUploadedFile('x.png', b'not an image', content_type='image/png')
+        self.assertEqual(self.client.post(f"/api/staff/{self.staff['t1'].id}/signature/", {'signature': bad}, format='multipart').status_code, 400)
+        self.client.force_authenticate(self.staff['t2'].user)
+        self.assertEqual(self.client.post(f"/api/staff/{self.staff['t1'].id}/signature/", {'signature': self.png()}, format='multipart').status_code, 404)

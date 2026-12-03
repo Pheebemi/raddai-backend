@@ -6,6 +6,10 @@ from django.contrib.auth import authenticate
 from django.db import transaction
 from django.db.models import Q, Sum, Count, Prefetch
 from django.utils import timezone
+from django.core.files.base import ContentFile
+from rest_framework.parsers import MultiPartParser, FormParser
+import base64
+import io
 from django.shortcuts import get_object_or_404
 import datetime as _datetime
 from .models import (
@@ -329,7 +333,11 @@ class StaffViewSet(viewsets.ModelViewSet):
         return [permissions.IsAuthenticated(), IsOwnerOrAdmin()]
 
     def get_queryset(self):
-        return self._scoped_queryset().select_related('user', 'class_teacher__academic_year').prefetch_related('subjects').order_by('id')
+        return self._scoped_queryset().select_related('user', 'class_teacher__academic_year').prefetch_related(
+            'subjects',
+            Prefetch('co_classes', queryset=Class.objects.select_related(
+                'academic_year', 'class_teacher__user', 'co_class_teacher__user')),
+        ).order_by('id')
 
     def _scoped_queryset(self):
         user = self.request.user
@@ -348,6 +356,7 @@ class StaffViewSet(viewsets.ModelViewSet):
 
         if not class_id:
             Class.objects.filter(class_teacher=staff).update(class_teacher=None)
+            Class.objects.filter(co_class_teacher=staff).update(co_class_teacher=None)
             serializer = self.get_serializer(staff)
             return Response(serializer.data)
 
@@ -356,12 +365,100 @@ class StaffViewSet(viewsets.ModelViewSet):
         except Class.DoesNotExist:
             return Response({'detail': 'Class not found.'}, status=status.HTTP_404_NOT_FOUND)
 
+        # A class has up to two class teachers: the first assigned and a second one.
+        if target_class.class_teacher_id not in (None, staff.id) and target_class.co_class_teacher_id not in (None, staff.id):
+            return Response(
+                {'detail': f'{target_class.name} already has two class teachers.'},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
         Class.objects.filter(class_teacher=staff).exclude(pk=target_class.pk).update(class_teacher=None)
-        target_class.class_teacher = staff
-        target_class.save()
+        Class.objects.filter(co_class_teacher=staff).exclude(pk=target_class.pk).update(co_class_teacher=None)
+        if staff.id not in (target_class.class_teacher_id, target_class.co_class_teacher_id):
+            if target_class.class_teacher_id is None:
+                target_class.class_teacher = staff
+            else:
+                target_class.co_class_teacher = staff
+            target_class.save()
 
         serializer = self.get_serializer(staff)
         return Response(serializer.data)
+
+    @action(detail=True, methods=['post', 'delete'], url_path='signature',
+            parser_classes=[MultiPartParser, FormParser])
+    def signature(self, request, pk=None):
+        """Upload (POST, field 'signature') or remove (DELETE) the staff member's signature."""
+        staff = self.get_object()
+        if request.user.role not in ['admin', 'management'] and staff.user_id != request.user.id:
+            return Response({'detail': 'Not allowed.'}, status=status.HTTP_403_FORBIDDEN)
+        if request.method == 'DELETE':
+            if staff.signature:
+                staff.signature.delete(save=False)
+            staff.signature = None
+            staff.save(update_fields=['signature'])
+            return Response(self.get_serializer(staff).data)
+        upload = request.FILES.get('signature')
+        if upload is None:
+            return Response({'detail': 'Choose an image.'}, status=status.HTTP_400_BAD_REQUEST)
+        if upload.size > 5 * 1024 * 1024:
+            return Response({'detail': 'Image is too large (max 5 MB).'}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            from PIL import Image
+            image = Image.open(upload)
+            image.load()
+            image = image.convert('RGBA')
+        except Exception:
+            return Response({'detail': 'That file is not a valid image.'}, status=status.HTTP_400_BAD_REQUEST)
+        # A photo or scan of a signature on white paper: drop the white so it sits cleanly on the card.
+        if image.getchannel('A').getextrema()[0] == 255:
+            from PIL import ImageChops
+            luminance = image.convert('L')
+            alpha = luminance.point(lambda v: max(0, min(255, (240 - v) * 4)))
+            image.putalpha(ImageChops.darker(alpha, image.getchannel('A')))
+        image.thumbnail((600, 300))
+        buffer = io.BytesIO()
+        image.save(buffer, format='PNG', optimize=True)
+        if staff.signature:
+            staff.signature.delete(save=False)
+        staff.signature.save(f'signature_{staff.pk}.png', ContentFile(buffer.getvalue()), save=True)
+        return Response(self.get_serializer(staff).data)
+
+
+def _signature_data_url(staff):
+    """The signature inlined as a data URL, so the report-card canvas can draw it without cross-origin trouble."""
+    if not staff or not staff.signature:
+        return None
+    try:
+        with staff.signature.open('rb') as fh:
+            return 'data:image/png;base64,' + base64.b64encode(fh.read()).decode()
+    except Exception:
+        return None
+
+
+@api_view(['GET'])
+@permission_classes([permissions.IsAuthenticated])
+def report_signatories(request):
+    """Who signs a class's report card: its class teacher(s) and the head (Headmaster below JSS 1, Principal from JSS 1)."""
+    klass = get_object_or_404(Class.objects.select_related('class_teacher__user', 'co_class_teacher__user'), pk=request.query_params.get('class_id'))
+    is_primary = klass.grade < 7
+    designation = Staff.Designation.HEAD_TEACHER if is_primary else Staff.Designation.PRINCIPAL
+    heads = list(Staff.objects.filter(designation=designation).select_related('user').order_by('id'))
+    head = next((h for h in heads if h.signature), heads[0] if heads else None)
+    term = request.query_params.get('term')
+    year = AcademicYear.objects.filter(pk=request.query_params.get('academic_year')).first() or klass.academic_year
+    report_date = getattr(year, f'{term}_term_report_date', None) if term in ('first', 'second', 'third') else None
+    return Response({
+        'report_date': report_date.isoformat() if report_date else None,
+        'class_teachers': [
+            {'name': t.user.get_full_name(), 'signature': _signature_data_url(t)}
+            for t in (klass.class_teacher, klass.co_class_teacher) if t
+        ],
+        'head': {
+            'title': 'Headmaster' if is_primary else 'Principal',
+            'name': head.user.get_full_name() if head else '',
+            'signature': _signature_data_url(head),
+        },
+    })
 
 
 class ParentViewSet(viewsets.ModelViewSet):
