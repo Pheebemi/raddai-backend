@@ -108,6 +108,10 @@ class AcademicYear(models.Model):
     first_term_resumes = models.DateField(null=True, blank=True)
     second_term_resumes = models.DateField(null=True, blank=True)
     third_term_resumes = models.DateField(null=True, blank=True)
+    # Date printed beside the signatures on each term's report card.
+    first_term_report_date = models.DateField(null=True, blank=True)
+    second_term_report_date = models.DateField(null=True, blank=True)
+    third_term_report_date = models.DateField(null=True, blank=True)
 
     class Meta:
         ordering = ['-start_date']
@@ -201,6 +205,8 @@ class Staff(models.Model):
     qualification = models.CharField(max_length=200, blank=True)
     bank_name = models.CharField(max_length=100, blank=True)
     account_number = models.CharField(max_length=20, blank=True)
+    # Handwritten signature (transparent PNG) printed on report cards.
+    signature = models.ImageField(upload_to='signatures/', blank=True, null=True)
     experience_years = models.PositiveIntegerField(default=0)
 
     # Subjects taught by this staff member

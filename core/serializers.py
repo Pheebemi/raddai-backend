@@ -169,10 +169,16 @@ class StaffSerializer(serializers.ModelSerializer):
     user_details = UserSerializer(source='user', read_only=True)
     subjects_count = serializers.SerializerMethodField()
     assigned_classes = serializers.SerializerMethodField()
+    has_signature = serializers.SerializerMethodField()
 
     class Meta:
         model = Staff
         fields = '__all__'
+        # Uploaded through POST /staff/<id>/signature/ so it is validated and resized.
+        read_only_fields = ['signature']
+
+    def get_has_signature(self, obj):
+        return bool(obj.signature)
 
     def get_subjects_count(self, obj):
         return len(obj.subjects.all())  # prefetched in the list view

@@ -35,6 +35,7 @@ urlpatterns = [
 
     # Dashboard endpoints
     path('dashboard/stats/', views.dashboard_stats, name='dashboard-stats'),
+    path('report-signatories/', views.report_signatories, name='report-signatories'),
 
     # Rankings endpoints
     path('rankings/class/', views.get_class_rankings, name='class_rankings'),
