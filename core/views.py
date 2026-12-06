@@ -469,6 +469,35 @@ class ParentViewSet(viewsets.ModelViewSet):
             serializer.save()
 
 
+def hidden_results_q():
+    """
+    Results a student or parent must not see yet: the active session's terms that
+    management has not made visible (Results Visibility). Earlier sessions are
+    left as they are.
+    """
+    return Q(academic_year__is_active=True) & (
+        Q(term='first', academic_year__first_term_visible=False)
+        | Q(term='second', academic_year__second_term_visible=False)
+        | Q(term='third', academic_year__third_term_visible=False)
+        | Q(term='final', academic_year__results_visible=False, academic_year__third_term_visible=False)
+    )
+
+
+def term_is_hidden(academic_year, term):
+    """True when this session's term is still hidden from students and parents."""
+    if not academic_year or not academic_year.is_active:
+        return False
+    if term == 'first':
+        return not academic_year.first_term_visible
+    if term == 'second':
+        return not academic_year.second_term_visible
+    if term == 'third':
+        return not academic_year.third_term_visible
+    if term == 'final':
+        return not (academic_year.results_visible or academic_year.third_term_visible)
+    return False
+
+
 class ResultViewSet(viewsets.ModelViewSet):
     queryset = Result.objects.all()
     serializer_class = ResultSerializer
@@ -497,13 +526,13 @@ class ResultViewSet(viewsets.ModelViewSet):
         elif user.role == 'student':
             try:
                 student_profile = user.student_profile
-                return Result.objects.filter(student=student_profile)
+                return Result.objects.filter(student=student_profile).exclude(hidden_results_q())
             except Exception:
                 return Result.objects.none()
         elif user.role == 'parent':
             try:
                 parent_profile = user.parent_profile
-                return Result.objects.filter(student__in=parent_profile.children.all())
+                return Result.objects.filter(student__in=parent_profile.children.all()).exclude(hidden_results_q())
             except Exception:
                 return Result.objects.none()
         return Result.objects.none()
@@ -1991,6 +2020,13 @@ def get_class_rankings(request):
                 status=status.HTTP_400_BAD_REQUEST
             )
 
+        # Students and parents see rankings only for terms management has made visible
+        if request.user.role in ('student', 'parent') and term_is_hidden(academic_year_obj, term):
+            return Response(
+                {'error': 'Results for this term have not been published yet.'},
+                status=status.HTTP_403_FORBIDDEN,
+            )
+
         qs = Class.objects.filter(id=class_id_int)
         if not qs.exists():
             return Response(
@@ -2480,7 +2516,7 @@ def dashboard_stats(request):
 
             stats = {
                 'current_class': current_class_name,
-                'total_results': Result.objects.filter(student=student_profile).count(),
+                'total_results': Result.objects.filter(student=student_profile).exclude(hidden_results_q()).count(),
                 'pending_fees': session_pending_fees,
                 'per_term_fee': float(per_term_fee) if academic_year and student_profile.current_class else 0,
                 'academic_year_id': academic_year.id if academic_year else None,

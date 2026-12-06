@@ -1998,6 +1998,8 @@ class ResultsListFilterTests(APITestCase):
         self.assertEqual(len(big), len(small))
 
     def test_other_roles_still_see_only_their_own_results(self):
+        self.year.first_term_visible = True  # a hidden term is not shown to students
+        self.year.save()
         a, b = self._student(self.klass), self._student(self.klass)
         self._result(a, self.maths, recorded=self.klass)
         self._result(b, self.maths, recorded=self.klass)
@@ -2110,3 +2112,58 @@ class ReportSignatoryTests(APITestCase):
         self.assertEqual(self.client.post(f"/api/staff/{self.staff['t1'].id}/signature/", {'signature': bad}, format='multipart').status_code, 400)
         self.client.force_authenticate(self.staff['t2'].user)
         self.assertEqual(self.client.post(f"/api/staff/{self.staff['t1'].id}/signature/", {'signature': self.png()}, format='multipart').status_code, 404)
+
+
+class ResultsVisibilityTests(APITestCase):
+    """Terms hidden in Results Visibility stay hidden from students and parents on every screen."""
+
+    def setUp(self):
+        from .models import Subject, Parent
+        self.year = AcademicYear.objects.create(
+            name='2034-2035', start_date=date(2034, 9, 1), end_date=date(2035, 7, 31), is_active=True,
+            first_term_visible=False, second_term_visible=True,
+        )
+        self.old_year = AcademicYear.objects.create(
+            name='2033-2034', start_date=date(2033, 9, 1), end_date=date(2034, 7, 31), is_active=False
+        )
+        self.klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        self.maths = Subject.objects.create(name='Mathematics')
+        su = User.objects.create_user(username='vis_student', password='pw12345!', role='student')
+        self.student = Student.objects.create(user=su, student_id='VIS1', current_class=self.klass)
+        pu = User.objects.create_user(username='vis_parent', password='pw12345!', role='parent')
+        self.parent = Parent.objects.create(user=pu, parent_id='VISP1')
+        self.parent.children.add(self.student)
+        self.manager = User.objects.create_user(username='vis_mgr', password='pw12345!', role='management')
+        for term, year in (('first', self.year), ('second', self.year), ('first', self.old_year)):
+            Result.objects.create(
+                student=self.student, subject=self.maths, academic_year=year, term=term,
+                ca1_score=5, ca2_score=5, ca3_score=5, exam_score=40,
+            )
+
+    def _terms(self, user):
+        self.client.force_authenticate(user=user)
+        rows = self.client.get('/api/results/').data['results']
+        return sorted((r['term'], r['academic_year']) for r in rows)
+
+    def test_hidden_term_is_not_returned_to_students_or_parents(self):
+        expected = [('first', self.old_year.id), ('second', self.year.id)]
+        self.assertEqual(self._terms(self.student.user), expected)
+        self.assertEqual(self._terms(self.parent.user), expected)
+
+    def test_management_still_sees_everything(self):
+        self.assertEqual(len(self._terms(self.manager)), 3)
+
+    def test_turning_a_term_on_shows_it(self):
+        self.year.first_term_visible = True
+        self.year.save()
+        self.assertEqual(len(self._terms(self.parent.user)), 3)
+
+    def test_rankings_for_a_hidden_term_are_refused_for_students_and_parents(self):
+        params = {'class_id': self.klass.id, 'term': 'first', 'academic_year': self.year.id}
+        for user in (self.student.user, self.parent.user):
+            self.client.force_authenticate(user=user)
+            self.assertEqual(self.client.get('/api/rankings/class/', params).status_code, 403)
+        self.client.force_authenticate(user=self.manager)
+        self.assertEqual(self.client.get('/api/rankings/class/', params).status_code, 200)
+        self.client.force_authenticate(user=self.student.user)
+        self.assertEqual(self.client.get('/api/rankings/class/', {**params, 'term': 'second'}).status_code, 200)
