@@ -2167,3 +2167,100 @@ class ResultsVisibilityTests(APITestCase):
         self.assertEqual(self.client.get('/api/rankings/class/', params).status_code, 200)
         self.client.force_authenticate(user=self.student.user)
         self.assertEqual(self.client.get('/api/rankings/class/', {**params, 'term': 'second'}).status_code, 200)
+
+
+class PerTermFeeTests(APITestCase):
+    """A fee can be set for one term only; a rate with no term still covers every term."""
+
+    def setUp(self):
+        self.year = AcademicYear.objects.create(
+            name='2036-2037', start_date=date(2036, 9, 1), end_date=date(2037, 7, 31), is_active=True
+        )
+        self.klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        self.all_terms = FeeStructure.objects.create(
+            academic_year=self.year, grade=7, fee_type='tuition', student_type='new', amount=50000
+        )
+        self.manager = User.objects.create_user(username='pt_mgr', password='pw12345!', role='management')
+        su = User.objects.create_user(username='pt_stu', password='pw12345!', role='student')
+        self.student = Student.objects.create(user=su, student_id='PT1', current_class=self.klass, student_type='new')
+        self.client.force_authenticate(user=self.manager)
+
+    def _second(self, amount=60000):
+        return FeeStructure.objects.create(
+            academic_year=self.year, grade=7, fee_type='tuition', student_type='new', term='second', amount=amount
+        )
+
+    def _fee(self, term=None):
+        from .views import _resolve_tuition_fee
+        fee = _resolve_tuition_fee(self.student, self.year, term=term)
+        return fee.amount if fee else None
+
+    def test_without_a_term_rate_every_term_pays_the_same(self):
+        self.assertEqual([self._fee(t) for t in ('first', 'second', 'third')], [50000, 50000, 50000])
+
+    def test_a_term_rate_changes_only_that_term(self):
+        self._second()
+        self.assertEqual([self._fee(t) for t in ('first', 'second', 'third')], [50000, 60000, 50000])
+
+    def test_a_term_rate_beats_a_more_specific_all_terms_rate(self):
+        FeeStructure.objects.create(
+            academic_year=self.year, grade=7, section='A', fee_type='tuition', student_type='new', amount=55000
+        )
+        self._second()
+        self.assertEqual([self._fee(t) for t in ('first', 'second')], [55000, 60000])
+
+    def test_term_only_rates_work_and_no_term_falls_back_to_the_earliest(self):
+        self.all_terms.delete()
+        for term, amount in (('third', 70000), ('first', 50000)):
+            FeeStructure.objects.create(
+                academic_year=self.year, grade=7, fee_type='tuition', student_type='new', term=term, amount=amount
+            )
+        self.assertEqual([self._fee(t) for t in ('first', 'second', 'third')], [50000, None, 70000])
+        self.assertEqual(self._fee(None), 50000)
+
+    def test_a_payment_is_measured_against_its_own_terms_rate(self):
+        self._second()
+        for term in ('first', 'second'):
+            response = self.client.post('/api/fee-payments/', {
+                'student': self.student.id, 'academic_year': self.year.id, 'term': term,
+                'fee_structure': self.all_terms.id, 'total_amount': 50000, 'transaction_id': f'PT-{term}',
+                'amount_paid': 50000, 'payment_method': 'cash', 'due_date': '2036-10-01',
+            }, format='json')
+            self.assertIn(response.status_code, (200, 201), response.content)
+        first = FeePayment.objects.get(term='first')
+        second = FeePayment.objects.get(term='second')
+        self.assertEqual((first.total_amount, first.status), (50000, 'paid'))
+        self.assertEqual((second.total_amount, second.status), (60000, 'partial'))
+
+    def test_editing_a_term_rate_updates_only_that_terms_payments(self):
+        rate = self._second()
+        for term in ('first', 'second'):
+            self.client.post('/api/fee-payments/', {
+                'student': self.student.id, 'academic_year': self.year.id, 'term': term,
+                'fee_structure': self.all_terms.id, 'total_amount': 50000, 'transaction_id': f'PT-{term}',
+                'amount_paid': 50000, 'payment_method': 'cash', 'due_date': '2036-10-01',
+            }, format='json')
+        self.client.patch(f'/api/fee-structures/{rate.id}/', {'amount': '50000'}, format='json')
+        self.assertEqual(
+            sorted(FeePayment.objects.values_list('term', 'total_amount', 'status')),
+            [('first', 50000, 'paid'), ('second', 50000, 'paid')],
+        )
+
+    def test_next_term_box_uses_the_next_terms_rate(self):
+        self._second()
+        first_card = self.client.get('/api/fees/next-term/', {'term': 'first', 'student': self.student.id}).json()
+        second_card = self.client.get('/api/fees/next-term/', {'term': 'second', 'student': self.student.id}).json()
+        self.assertEqual(first_card['students'][str(self.student.id)]['fee'], 60000)  # next term = second
+        self.assertEqual(second_card['students'][str(self.student.id)]['fee'], 50000)  # next term = third
+
+    def test_student_dashboard_session_total_adds_each_terms_rate(self):
+        from .views import _session_tuition_total
+        self._second()
+        self.assertEqual(_session_tuition_total(self.student, self.year), 160000)
+
+    def test_the_same_class_can_have_a_rate_per_term(self):
+        for term, amount in (('first', 1), ('second', 2), ('third', 3)):
+            FeeStructure.objects.create(
+                academic_year=self.year, grade=7, fee_type='tuition', student_type='new', term=term, amount=amount
+            )
+        self.assertEqual(FeeStructure.objects.filter(grade=7).count(), 4)
