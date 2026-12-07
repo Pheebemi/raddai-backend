@@ -348,6 +348,12 @@ class FeeStructure(models.Model):
                    "set to override just one section, e.g. 'A'.",
     )
     fee_type = models.CharField(max_length=20, choices=FeeType.choices)
+    # Blank = the same rate for every term. Set a term to charge a different rate
+    # in just that term (it wins over the blank, all-terms rate).
+    term = models.CharField(
+        max_length=10, blank=True, default='',
+        choices=[('first', 'First Term'), ('second', 'Second Term'), ('third', 'Third Term')],
+    )
     gender = models.CharField(max_length=10, choices=Gender.choices, blank=True, default='')
     department = models.CharField(max_length=10, choices=Department.choices, blank=True, default='')
     student_type = models.CharField(
@@ -358,12 +364,13 @@ class FeeStructure(models.Model):
 
     class Meta:
         unique_together = [
-            'academic_year', 'grade', 'section', 'fee_type', 'gender', 'department', 'student_type'
+            'academic_year', 'grade', 'section', 'fee_type', 'term', 'gender', 'department', 'student_type'
         ]
 
     def __str__(self):
         section_label = f" {self.section}" if self.section else ""
-        return f"Grade {self.grade}{section_label} - {self.fee_type} - {self.student_type} ({self.academic_year})"
+        term_label = f" {self.term} term" if self.term else ""
+        return f"Grade {self.grade}{section_label} - {self.fee_type}{term_label} - {self.student_type} ({self.academic_year})"
 
 
 class FeePayment(models.Model):

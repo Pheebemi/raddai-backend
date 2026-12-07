@@ -687,11 +687,18 @@ class FeeStructureViewSet(viewsets.ModelViewSet):
         return super().destroy(request, *args, **kwargs)
 
 
-def _resolve_tuition_fee(student, academic_year, klass=None, student_type=None):
+TERMS = ('first', 'second', 'third')
+
+
+def _resolve_tuition_fee(student, academic_year, klass=None, student_type=None, term=None):
     """
     Resolve the most specific tuition rate for a student's current class.
     `klass` and `student_type` let a caller ask "what would this student pay
     in that class" (next session's fee on the report card).
+
+    `term` picks the rate for that term: a rate set for just that term wins
+    over a rate with no term (which covers every term). Without a term, the
+    all-terms rate is preferred, else the earliest term's rate.
     """
     klass = klass or (student.current_class if student else None)
     if not student or not klass or not academic_year:
@@ -702,7 +709,7 @@ def _resolve_tuition_fee(student, academic_year, klass=None, student_type=None):
     student_type = student_type or student.student_type
 
     def find_fee(fee_student_type):
-        return FeeStructure.objects.filter(
+        qs = FeeStructure.objects.filter(
             academic_year=academic_year,
             grade=grade,
             fee_type=FeeStructure.FeeType.TUITION,
@@ -715,12 +722,28 @@ def _resolve_tuition_fee(student, academic_year, klass=None, student_type=None):
             Q(department=student.department) | Q(department='')
         ).filter(
             Q(section=section) | Q(section='')
-        ).order_by('-section', '-gender', '-department').first()
+        )
+        if term:
+            # A rate for this term beats the all-terms rate, then the most specific class/student.
+            return qs.filter(Q(term=term) | Q(term='')).order_by(
+                '-term', '-section', '-gender', '-department'
+            ).first()
+        return qs.order_by('term', '-section', '-gender', '-department').first()
 
     fee_structure = find_fee(student_type)
     if not fee_structure and student_type == StudentType.RETURNING:
         fee_structure = find_fee(StudentType.NEW)
     return fee_structure
+
+
+def _session_tuition_total(student, academic_year, klass=None, student_type=None):
+    """What the student pays across the three terms of a session (each term's own rate)."""
+    total = 0
+    for t in TERMS:
+        fee = _resolve_tuition_fee(student, academic_year, klass=klass, student_type=student_type, term=t)
+        if fee:
+            total += fee.amount
+    return total
 
 
 def no_tuition_fee_message(student, academic_year):
@@ -741,7 +764,7 @@ def no_tuition_fee_message(student, academic_year):
     facts = (f"{cls.name}, {student.get_student_type_display().lower()} student, "
              f"gender {student.gender or 'not set'}, department {student.department or 'not set'}")
     listed = '; '.join(
-        f"{r.get_student_type_display().lower()} / gender {r.gender or 'all'} / "
+        f"{r.get_student_type_display().lower()} / term {r.term or 'all'} / gender {r.gender or 'all'} / "
         f"department {r.department or 'all'} / section {r.section or 'all'}"
         for r in rates[:6]
     )
@@ -760,7 +783,7 @@ def _current_tuition_for_payment(payment):
     student, year, recorded = payment.student, payment.academic_year, payment.fee_structure
     current_class = student.current_class
     if year and current_class and current_class.academic_year_id == year.id:
-        resolved = _resolve_tuition_fee(student, year)
+        resolved = _resolve_tuition_fee(student, year, term=payment.term)
         if resolved:
             return resolved
     if recorded and recorded.fee_type == FeeStructure.FeeType.TUITION:
@@ -870,7 +893,7 @@ class FeePaymentViewSet(viewsets.ModelViewSet):
         fee_structure = data.get('fee_structure')
         incoming_amount = data.get('amount_paid') or 0
 
-        resolved_fee_structure = _resolve_tuition_fee(student, academic_year) or fee_structure
+        resolved_fee_structure = _resolve_tuition_fee(student, academic_year, term=term) or fee_structure
         full_amount = resolved_fee_structure.amount if resolved_fee_structure else None
 
         if full_amount is None:
@@ -1302,11 +1325,6 @@ def flutterwave_webhook(request):
     if not academic_year:
         return Response({'error': 'No active academic year'}, status=status.HTTP_400_BAD_REQUEST)
 
-    fee_structure = _resolve_tuition_fee(student, academic_year)
-    if not fee_structure:
-        return Response({'error': no_tuition_fee_message(student, academic_year)}, status=status.HTTP_400_BAD_REQUEST)
-    total_amount = float(fee_structure.amount)
-
     # Term from meta, else the first term not yet fully paid
     term = meta.get('term')
     if term not in ('first', 'second', 'third'):
@@ -1317,6 +1335,11 @@ def flutterwave_webhook(request):
                 break
     if not term:
         term = 'first'
+
+    fee_structure = _resolve_tuition_fee(student, academic_year, term=term)
+    if not fee_structure:
+        return Response({'error': no_tuition_fee_message(student, academic_year)}, status=status.HTTP_400_BAD_REQUEST)
+    total_amount = float(fee_structure.amount)
 
     today = date.today()
     last_day = calendar.monthrange(today.year, today.month)[1]
@@ -1423,7 +1446,7 @@ def verify_flutterwave_payment(request):
         return Response({'error': 'Academic year not found'}, status=status.HTTP_404_NOT_FOUND)
 
     # Resolve the same specific rate shown to the student before recording payment.
-    fee_structure = _resolve_tuition_fee(student, academic_year_obj)
+    fee_structure = _resolve_tuition_fee(student, academic_year_obj, term=term if term in TERMS else None)
 
     total_amount = float(fee_structure.amount) if fee_structure else verified_amount
 
@@ -1527,7 +1550,7 @@ def record_manual_payment(request):
                 break
         term = term or 'first'
 
-    fee_structure = _resolve_tuition_fee(student, academic_year)
+    fee_structure = _resolve_tuition_fee(student, academic_year, term=term)
     if not fee_structure:
         return Response({
             'error': no_tuition_fee_message(student, academic_year)
@@ -1761,7 +1784,7 @@ def next_term_info(request):
         cls = student.current_class
         info = {'fee': None, 'class_name': cls.name if cls else '', 'graduating': False}
         if cls and term != 'third' and cls.academic_year_id == year.id:
-            fee = _resolve_tuition_fee(student, year)
+            fee = _resolve_tuition_fee(student, year, term=next_term)
             info['fee'] = float(fee.amount) if fee else None
         elif cls and term == 'third' and cls.academic_year_id == year.id:
             if cls.grade >= HIGHEST_GRADE:
@@ -1772,7 +1795,7 @@ def next_term_info(request):
                 next_class = candidates.filter(section=cls.section).first() or candidates.first()
                 if next_class:
                     info['class_name'] = next_class.name
-                    fee = _resolve_tuition_fee(student, next_year, klass=next_class, student_type=StudentType.RETURNING)
+                    fee = _resolve_tuition_fee(student, next_year, klass=next_class, student_type=StudentType.RETURNING, term='first')
                     info['fee'] = float(fee.amount) if fee else None
         results[str(student.pk)] = info
 
@@ -2281,7 +2304,8 @@ def get_student_term_fee(request):
         if not academic_year:
             return Response({'fee': None, 'reason': 'no_academic_year'})
 
-        fee_structure = _resolve_tuition_fee(student, academic_year)
+        term = request.query_params.get('term')
+        fee_structure = _resolve_tuition_fee(student, academic_year, term=term if term in TERMS else None)
 
         if not fee_structure:
             return Response({'fee': None, 'reason': 'no_fee_structure'})
@@ -2295,6 +2319,8 @@ def get_student_term_fee(request):
             'student_type': student.student_type,
             'rate_student_type': fee_structure.student_type,
             'rate_section': fee_structure.section,
+            'rate_term': fee_structure.term,
+            'session_total': float(_session_tuition_total(student, academic_year)),
             'academic_year': academic_year.name,
             'academic_year_id': academic_year.id,
         })
@@ -2354,10 +2380,8 @@ def dashboard_stats(request):
                         student.department,
                     )
                     if cache_key not in fee_cache:
-                        fee_cache[cache_key] = _resolve_tuition_fee(student, calc_year)
-                    fee_structure = fee_cache[cache_key]
-                    if fee_structure:
-                        total_expected += float(fee_structure.amount) * 3
+                        fee_cache[cache_key] = _session_tuition_total(student, calc_year)
+                    total_expected += float(fee_cache[cache_key])
             else:
                 # Old year: use recorded_class from results (historical enrolment)
                 from django.db.models import Count as RCount
@@ -2375,16 +2399,19 @@ def dashboard_stats(request):
                         grade_counts[grade] = set()
                     grade_counts[grade].add(row['student'])
                 for grade, students_set in grade_counts.items():
-                    fee = FeeStructure.objects.filter(
-                        academic_year=calc_year,
-                        grade=grade,
-                        fee_type=FeeStructure.FeeType.TUITION,
-                        student_type=StudentType.NEW,
-                        gender='',
-                        department='',
-                        section='',
-                    ).values_list('amount', flat=True).first() or 0
-                    total_expected += fee * 3 * len(students_set)
+                    session_fee = 0
+                    for t in TERMS:
+                        rates = FeeStructure.objects.filter(
+                            academic_year=calc_year,
+                            grade=grade,
+                            fee_type=FeeStructure.FeeType.TUITION,
+                            student_type=StudentType.NEW,
+                            gender='',
+                            department='',
+                            section='',
+                        ).filter(Q(term=t) | Q(term='')).order_by('-term')
+                        session_fee += rates.values_list('amount', flat=True).first() or 0
+                    total_expected += session_fee * len(students_set)
 
         paid_in_year = float(
             payment_qs.filter(status='paid').aggregate(total=Sum('amount_paid'))['total'] or 0
@@ -2501,9 +2528,14 @@ def dashboard_stats(request):
             session_pending_fees = 0
 
             if academic_year and student_profile.current_class:
-                fee_structure = _resolve_tuition_fee(student_profile, academic_year)
+                session_total_fee = _session_tuition_total(student_profile, academic_year)
+                # The rate for the first term not yet fully paid (the last term once all are paid)
+                paid_terms = set(FeePayment.objects.filter(
+                    student=student_profile, academic_year=academic_year, status='paid'
+                ).values_list('term', flat=True))
+                next_payable = next((t for t in TERMS if t not in paid_terms), TERMS[-1])
+                fee_structure = _resolve_tuition_fee(student_profile, academic_year, term=next_payable)
                 per_term_fee = fee_structure.amount if fee_structure else 0
-                session_total_fee = per_term_fee * 3
 
                 paid_agg = FeePayment.objects.filter(
                     student=student_profile,
