@@ -144,6 +144,9 @@ class Subject(models.Model):
     code = models.CharField(max_length=20, unique=True, blank=True, null=True, default=None)
     description = models.TextField(blank=True)
     grades = models.JSONField(default=list, blank=True)
+    # Not every student takes this subject (IRK or CRK, say). Only students chosen
+    # under "Choose students" have its results counted and shown.
+    is_optional = models.BooleanField(default=False)
 
     def __str__(self):
         return f"{self.name} ({self.code})" if self.code else self.name
@@ -174,6 +177,20 @@ class Student(models.Model):
 
     def __str__(self):
         return f"{self.user.get_full_name()} (ID: {self.student_id})"
+
+
+class SubjectEnrollment(models.Model):
+    """A student who takes an optional subject (see Subject.is_optional)."""
+    # db_constraint=False: the school's MySQL refused database-level foreign keys on
+    # new tables (errno 150); Django still cascades in code and joins work.
+    subject = models.ForeignKey(Subject, on_delete=models.CASCADE, related_name='enrollments', db_constraint=False)
+    student = models.ForeignKey(Student, on_delete=models.CASCADE, related_name='subject_enrollments', db_constraint=False)
+
+    class Meta:
+        unique_together = ['subject', 'student']
+
+    def __str__(self):
+        return f"{self.student} takes {self.subject}"
 
 
 class Staff(models.Model):

@@ -2264,3 +2264,123 @@ class PerTermFeeTests(APITestCase):
                 academic_year=self.year, grade=7, fee_type='tuition', student_type='new', term=term, amount=amount
             )
         self.assertEqual(FeeStructure.objects.filter(grade=7).count(), 4)
+
+
+class OptionalSubjectTests(APITestCase):
+    """IRK/CRK: only the students chosen for an optional subject have it counted and shown."""
+
+    def setUp(self):
+        from .models import Subject, SubjectEnrollment
+        self.year = AcademicYear.objects.create(
+            name='2037-2038', start_date=date(2037, 9, 1), end_date=date(2038, 7, 31), is_active=True,
+            first_term_visible=True,
+        )
+        self.klass = Class.objects.create(name='SS 1 A', grade=10, section='A', academic_year=self.year)
+        self.other_class = Class.objects.create(name='SS 1 B', grade=10, section='B', academic_year=self.year)
+        self.maths = Subject.objects.create(name='Mathematics')
+        self.irk = Subject.objects.create(name='IRK', is_optional=True)
+        self.crk = Subject.objects.create(name='CRK', is_optional=True)
+        self.manager = User.objects.create_user(username='os_mgr', password='pw12345!', role='management')
+        self.teacher_user = User.objects.create_user(username='os_teacher', password='pw12345!', role='staff')
+        Staff.objects.create(user=self.teacher_user, staff_id='OST1')
+        self.amina = self._student('Amina')   # takes IRK
+        self.chidi = self._student('Chidi')   # takes CRK
+        self.bola = self._student('Bola')     # not chosen for either yet
+        for st, subj in ((self.amina, self.irk), (self.chidi, self.crk)):
+            SubjectEnrollment.objects.create(subject=subj, student=st)
+        for st in (self.amina, self.chidi, self.bola):
+            for subj, exam in ((self.maths, 50), (self.irk, 0 if st is self.chidi else 50), (self.crk, 0 if st is self.amina else 50)):
+                Result.objects.create(
+                    student=st, subject=subj, academic_year=self.year, term='first', recorded_class=self.klass,
+                    ca1_score=5, ca2_score=5, ca3_score=5, exam_score=exam,
+                )
+
+    def _student(self, name):
+        user = User.objects.create_user(username=f'os_{name.lower()}', password='pw12345!', first_name=name, role='student')
+        return Student.objects.create(user=user, student_id=f'OS-{name}', current_class=self.klass)
+
+    def test_student_sees_only_the_subjects_they_take(self):
+        self.client.force_authenticate(user=self.amina.user)
+        names = sorted(r['subject_name'] for r in self.client.get('/api/results/').data['results'])
+        self.assertEqual(names, ['IRK', 'Mathematics'])
+        self.client.force_authenticate(user=self.chidi.user)
+        names = sorted(r['subject_name'] for r in self.client.get('/api/results/').data['results'])
+        self.assertEqual(names, ['CRK', 'Mathematics'])
+
+    def test_student_not_chosen_for_either_sees_neither(self):
+        self.client.force_authenticate(user=self.bola.user)
+        names = sorted(r['subject_name'] for r in self.client.get('/api/results/').data['results'])
+        self.assertEqual(names, ['Mathematics'])
+
+    def test_management_export_leaves_out_untaken_subjects(self):
+        self.client.force_authenticate(user=self.manager)
+        rows = self.client.get('/api/results/', {'class_id': self.klass.id}).data['results']
+        pairs = sorted((r['student'], r['subject_name']) for r in rows)
+        self.assertEqual(len(pairs), 5)  # 3 maths + Amina IRK + Chidi CRK
+        self.assertNotIn((self.amina.id, 'CRK'), pairs)
+        self.assertNotIn((self.bola.id, 'IRK'), pairs)
+
+    def test_a_zero_in_the_other_subject_does_not_pull_the_average_down(self):
+        self.client.force_authenticate(user=self.manager)
+        data = self.client.get('/api/rankings/class/', {
+            'class_id': self.klass.id, 'term': 'first', 'academic_year': self.year.id,
+        }).data
+        by_student = {r['student_id']: r for r in data['rankings']}
+        self.assertEqual(by_student[self.amina.id]['subject_count'], 2)
+        self.assertEqual(by_student[self.amina.id]['average_percentage'], 65.0)  # (65 + 65) / 2, not dragged by the 0 CRK row
+        self.assertEqual(by_student[self.bola.id]['subject_count'], 1)
+
+    def test_ticking_a_student_brings_their_results_back(self):
+        from .models import SubjectEnrollment
+        SubjectEnrollment.objects.create(subject=self.crk, student=self.bola)
+        self.client.force_authenticate(user=self.bola.user)
+        names = sorted(r['subject_name'] for r in self.client.get('/api/results/').data['results'])
+        self.assertEqual(names, ['CRK', 'Mathematics'])
+
+    def test_other_subjects_are_untouched(self):
+        self.client.force_authenticate(user=self.bola.user)
+        self.assertIn('Mathematics', [r['subject_name'] for r in self.client.get('/api/results/').data['results']])
+
+    def test_management_chooses_students_for_a_class(self):
+        self.client.force_authenticate(user=self.manager)
+        url = f'/api/subjects/{self.irk.id}/enrollment/'
+        got = self.client.get(url, {'class_id': self.klass.id}).data
+        self.assertEqual({s['name']: s['enrolled'] for s in got['students']}, {'Amina': True, 'Chidi': False, 'Bola': False})
+        saved = self.client.put(url, {'class_id': self.klass.id, 'student_ids': [self.chidi.id, self.bola.id]}, format='json')
+        self.assertEqual(saved.status_code, 200, saved.content)
+        self.assertEqual({s['name']: s['enrolled'] for s in saved.data['students']}, {'Amina': False, 'Chidi': True, 'Bola': True})
+
+    def test_saving_one_class_leaves_other_classes_alone(self):
+        from .models import SubjectEnrollment
+        user = User.objects.create_user(username='os_other', password='pw12345!', role='student')
+        outsider = Student.objects.create(user=user, student_id='OS-Out', current_class=self.other_class)
+        SubjectEnrollment.objects.create(subject=self.irk, student=outsider)
+        self.client.force_authenticate(user=self.manager)
+        self.client.put(f'/api/subjects/{self.irk.id}/enrollment/', {'class_id': self.klass.id, 'student_ids': []}, format='json')
+        self.assertTrue(SubjectEnrollment.objects.filter(subject=self.irk, student=outsider).exists())
+        self.assertFalse(SubjectEnrollment.objects.filter(subject=self.irk, student=self.amina).exists())
+
+    def test_cannot_choose_students_outside_the_class_or_for_a_normal_subject(self):
+        self.client.force_authenticate(user=self.manager)
+        user = User.objects.create_user(username='os_out2', password='pw12345!', role='student')
+        outsider = Student.objects.create(user=user, student_id='OS-Out2', current_class=self.other_class)
+        bad = self.client.put(f'/api/subjects/{self.irk.id}/enrollment/', {'class_id': self.klass.id, 'student_ids': [outsider.id]}, format='json')
+        self.assertEqual(bad.status_code, 400)
+        normal = self.client.get(f'/api/subjects/{self.maths.id}/enrollment/', {'class_id': self.klass.id})
+        self.assertEqual(normal.status_code, 400)
+
+    def test_teachers_can_read_but_only_management_can_save(self):
+        self.client.force_authenticate(user=self.teacher_user)
+        url = f'/api/subjects/{self.irk.id}/enrollment/'
+        self.assertEqual(self.client.get(url, {'class_id': self.klass.id}).status_code, 200)
+        self.assertEqual(self.client.put(url, {'class_id': self.klass.id, 'student_ids': []}, format='json').status_code, 403)
+        self.client.force_authenticate(user=self.amina.user)
+        self.assertEqual(self.client.get(url, {'class_id': self.klass.id}).status_code, 403)
+
+    def test_is_optional_can_be_set_by_management_only(self):
+        self.client.force_authenticate(user=self.manager)
+        r = self.client.patch(f'/api/subjects/{self.maths.id}/', {'is_optional': True}, format='json')
+        self.assertEqual(r.status_code, 200)
+        self.assertTrue(r.data['is_optional'])
+        self.client.force_authenticate(user=self.teacher_user)
+        self.assertEqual(self.client.patch(f'/api/subjects/{self.maths.id}/', {'is_optional': False}, format='json').status_code, 403)
