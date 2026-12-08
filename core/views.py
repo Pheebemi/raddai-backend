@@ -4,7 +4,7 @@ from rest_framework.response import Response
 from rest_framework_simplejwt.tokens import RefreshToken
 from django.contrib.auth import authenticate
 from django.db import transaction
-from django.db.models import Q, Sum, Count, Prefetch
+from django.db.models import Q, Sum, Count, Prefetch, Exists, OuterRef
 from django.utils import timezone
 from django.core.files.base import ContentFile
 from rest_framework.parsers import MultiPartParser, FormParser
@@ -14,7 +14,7 @@ from django.shortcuts import get_object_or_404
 import datetime as _datetime
 from .models import (
     User, AcademicYear, Class, Subject, Student, Staff, Parent,
-    Result, FeeStructure, FeePayment, PaymentEntry, StaffSalary, Announcement, Attendance,
+    Result, FeeStructure, FeePayment, PaymentEntry, StaffSalary, Announcement, Attendance, SubjectEnrollment,
     AdmissionSetting, AdmissionFee, Application, ClassLevel, StudentType
 )
 from .serializers import (
@@ -216,7 +216,7 @@ class SubjectViewSet(viewsets.ModelViewSet):
     pagination_class = None
 
     def get_permissions(self):
-        if self.action in ['list', 'retrieve']:
+        if self.action in ['list', 'retrieve', 'enrollment']:  # enrollment checks the role itself
             return [permissions.IsAuthenticated()]
         return [permissions.IsAuthenticated(), IsManagementOrAdmin()]
 
@@ -232,6 +232,68 @@ class SubjectViewSet(viewsets.ModelViewSet):
                 pass
         return qs
 
+    def _enrollment_payload(self, subject, klass):
+        taking = set(SubjectEnrollment.objects.filter(
+            subject=subject, student__current_class=klass
+        ).values_list('student_id', flat=True))
+        students = Student.objects.filter(current_class=klass).select_related('user').order_by('user__first_name', 'user__last_name', 'id')
+        return {
+            'subject': subject.id,
+            'subject_name': subject.name,
+            'is_optional': subject.is_optional,
+            'class_id': klass.id,
+            'students': [
+                {
+                    'id': st.id,
+                    'student_id': st.student_id,
+                    'name': st.user.get_full_name(),
+                    'enrolled': st.id in taking,
+                }
+                for st in students
+            ],
+        }
+
+    @action(detail=True, methods=['get', 'put'], url_path='enrollment')
+    def enrollment(self, request, pk=None):
+        """
+        Who takes an optional subject, for one class. GET lists the class with a flag per
+        student (management, admin and staff, so teachers upload only for them).
+        PUT {class_id, student_ids} saves the choice for that class (management and admin).
+        """
+        subject = self.get_object()
+        role = request.user.role
+        if request.method == 'PUT':
+            if role not in ('admin', 'management'):
+                return Response({'detail': 'Only management can choose who takes a subject.'}, status=status.HTTP_403_FORBIDDEN)
+        elif role not in ('admin', 'management', 'staff'):
+            return Response({'detail': 'Not allowed.'}, status=status.HTTP_403_FORBIDDEN)
+
+        data = request.data if request.method == 'PUT' else request.query_params
+        klass = Class.objects.filter(pk=data.get('class_id')).first()
+        if klass is None:
+            return Response({'detail': 'Choose a class.'}, status=status.HTTP_400_BAD_REQUEST)
+        if not subject.is_optional:
+            return Response({'detail': f'{subject.name} is not an optional subject. Tick "Students choose this subject" first.'},
+                            status=status.HTTP_400_BAD_REQUEST)
+
+        if request.method == 'PUT':
+            ids = request.data.get('student_ids')
+            if not isinstance(ids, list):
+                return Response({'detail': 'student_ids must be a list.'}, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                chosen = {int(i) for i in ids}
+            except (TypeError, ValueError):
+                return Response({'detail': 'student_ids must be numbers.'}, status=status.HTTP_400_BAD_REQUEST)
+            in_class = set(Student.objects.filter(current_class=klass).values_list('id', flat=True))
+            if chosen - in_class:
+                return Response({'detail': 'Some students are not in this class.'}, status=status.HTTP_400_BAD_REQUEST)
+            with transaction.atomic():
+                SubjectEnrollment.objects.filter(subject=subject, student_id__in=in_class - chosen).delete()
+                existing = set(SubjectEnrollment.objects.filter(subject=subject, student_id__in=chosen).values_list('student_id', flat=True))
+                SubjectEnrollment.objects.bulk_create(
+                    [SubjectEnrollment(subject=subject, student_id=sid) for sid in chosen - existing]
+                )
+        return Response(self._enrollment_payload(subject, klass))
 
 
 
@@ -469,6 +531,16 @@ class ParentViewSet(viewsets.ModelViewSet):
             serializer.save()
 
 
+def exclude_untaken_optional(qs):
+    """
+    Leave out results of an optional subject (IRK, CRK...) for students who were
+    not chosen to take it, so it never shows on their card or touches their
+    average, even if a 0 row was saved for them.
+    """
+    taken = SubjectEnrollment.objects.filter(subject_id=OuterRef('subject_id'), student_id=OuterRef('student_id'))
+    return qs.annotate(_takes_subject=Exists(taken)).exclude(subject__is_optional=True, _takes_subject=False)
+
+
 def hidden_results_q():
     """
     Results a student or parent must not see yet: the active session's terms that
@@ -510,6 +582,9 @@ class ResultViewSet(viewsets.ModelViewSet):
             serializer.save()
 
     def get_queryset(self):
+        return exclude_untaken_optional(self._role_queryset())
+
+    def _role_queryset(self):
         user = self.request.user
 
         if user.role == 'admin' or user.role == 'management':
@@ -2074,10 +2149,10 @@ def get_class_rankings(request):
                 )
 
         # Use recorded_class when set; fall back to current_class only when recorded_class is NULL
-        results = Result.objects.filter(
+        results = exclude_untaken_optional(Result.objects.filter(
             term=term,
             academic_year=academic_year_obj,
-        ).filter(
+        )).filter(
             Q(recorded_class_id=class_id_int) |
             Q(recorded_class__isnull=True, student__current_class_id=class_id_int)
         ).select_related('student', 'subject', 'academic_year')
@@ -2548,7 +2623,7 @@ def dashboard_stats(request):
 
             stats = {
                 'current_class': current_class_name,
-                'total_results': Result.objects.filter(student=student_profile).exclude(hidden_results_q()).count(),
+                'total_results': exclude_untaken_optional(Result.objects.filter(student=student_profile)).exclude(hidden_results_q()).count(),
                 'pending_fees': session_pending_fees,
                 'per_term_fee': float(per_term_fee) if academic_year and student_profile.current_class else 0,
                 'academic_year_id': academic_year.id if academic_year else None,
