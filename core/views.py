@@ -2209,16 +2209,15 @@ def get_class_rankings(request):
                 student_data['average_percentage'] = 0.0
             rankings_list.append(student_data)
 
-        rankings_list.sort(key=lambda x: x['average_percentage'], reverse=True)
-
-        current_position = 1
-        previous_percentage = None
-
-        for i, student in enumerate(rankings_list):
-            if previous_percentage is not None and student['average_percentage'] < previous_percentage:
-                current_position = i + 1
-            student['position'] = current_position
-            previous_percentage = student['average_percentage']
+        # The school does not show class positions: no rank is returned and the list is A-Z by name.
+        # Students and parents only ever get their own average (their children's, for a parent).
+        rankings_list.sort(key=lambda x: (x['student_name'] or '').lower())
+        if request.user.role == 'student':
+            own = getattr(request.user, 'student_profile', None)
+            rankings_list = [r for r in rankings_list if own and r['student_id'] == own.id]
+        elif request.user.role == 'parent':
+            kids = set(request.user.parent_profile.children.values_list('id', flat=True)) if hasattr(request.user, 'parent_profile') else set()
+            rankings_list = [r for r in rankings_list if r['student_id'] in kids]
 
         return Response({
             'rankings': rankings_list,
