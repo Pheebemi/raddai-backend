@@ -2384,3 +2384,50 @@ class OptionalSubjectTests(APITestCase):
         self.assertTrue(r.data['is_optional'])
         self.client.force_authenticate(user=self.teacher_user)
         self.assertEqual(self.client.patch(f'/api/subjects/{self.maths.id}/', {'is_optional': False}, format='json').status_code, 403)
+
+
+class RankingsNoPositionTests(APITestCase):
+    """The school shows averages, never class positions."""
+
+    def setUp(self):
+        from .models import Subject, Parent
+        self.year = AcademicYear.objects.create(
+            name='2038-2039', start_date=date(2038, 9, 1), end_date=date(2039, 7, 31), is_active=True,
+            first_term_visible=True,
+        )
+        self.klass = Class.objects.create(name='JSS 1 A', grade=7, section='A', academic_year=self.year)
+        maths = Subject.objects.create(name='Mathematics')
+        self.students = {}
+        for name, exam in (('Zainab', 70), ('Ade', 40), ('Musa', 55)):
+            user = User.objects.create_user(username=f'np_{name.lower()}', password='pw12345!', first_name=name, role='student')
+            st = Student.objects.create(user=user, student_id=f'NP-{name}', current_class=self.klass)
+            Result.objects.create(
+                student=st, subject=maths, academic_year=self.year, term='first', recorded_class=self.klass,
+                ca1_score=5, ca2_score=5, ca3_score=5, exam_score=exam,
+            )
+            self.students[name] = st
+        pu = User.objects.create_user(username='np_parent', password='pw12345!', role='parent')
+        self.parent = Parent.objects.create(user=pu, parent_id='NPP1')
+        self.parent.children.add(self.students['Ade'])
+        self.manager = User.objects.create_user(username='np_mgr', password='pw12345!', role='management')
+        self.params = {'class_id': self.klass.id, 'term': 'first', 'academic_year': self.year.id}
+
+    def _get(self, user):
+        self.client.force_authenticate(user=user)
+        response = self.client.get('/api/rankings/class/', self.params)
+        self.assertEqual(response.status_code, 200, response.content)
+        return response.data
+
+    def test_no_position_is_returned_and_the_list_is_alphabetical(self):
+        data = self._get(self.manager)
+        self.assertEqual([r['student_name'] for r in data['rankings']], ['Ade', 'Musa', 'Zainab'])
+        self.assertTrue(all('position' not in r for r in data['rankings']))
+        self.assertEqual([r['average_percentage'] for r in data['rankings']], [55.0, 70.0, 85.0])
+
+    def test_a_student_gets_only_their_own_average(self):
+        rows = self._get(self.students['Musa'].user)['rankings']
+        self.assertEqual([r['student_name'] for r in rows], ['Musa'])
+
+    def test_a_parent_gets_only_their_childrens_averages(self):
+        rows = self._get(self.parent.user)['rankings']
+        self.assertEqual([r['student_name'] for r in rows], ['Ade'])
